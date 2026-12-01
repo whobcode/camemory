@@ -1,0 +1,29 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "camemory",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "routes": [{ "pattern": "camemory.hwmnbn.me", "custom_domain": true }],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "camemory-media" }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "LIVE", "class_name": "LiveRoom" },
+      { "name": "LIBRARY", "class_name": "Library" }
+    ],
+    // Apply new versions (including password changes) right away, so open live
+    // connections are dropped and must sign in again instead of lingering on old code.
+    "code_update_strategy": { "mode": "immediate" }
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LiveRoom", "Library"] }],
+  "ratelimits": [
+    { "name": "LOGIN_LIMIT", "namespace_id": "4201", "simple": { "limit": 10, "period": 60 } }
+  ],
+  "observability": { "enabled": true }
+}

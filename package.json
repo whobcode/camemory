@@ -1,0 +1,17 @@
+{
+  "name": "camemory",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "types": "wrangler types",
+    "check": "tsc --noEmit",
+    "vendor": "mkdir -p public/vendor/mediapipe/wasm && cp node_modules/@mediapipe/tasks-vision/vision_bundle.mjs public/vendor/mediapipe/ && cp node_modules/@mediapipe/tasks-vision/wasm/vision_wasm_internal.js node_modules/@mediapipe/tasks-vision/wasm/vision_wasm_internal.wasm public/vendor/mediapipe/wasm/"
+  },
+  "devDependencies": {
+    "@mediapipe/tasks-vision": "1.2.2",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.166.0"
+  }
+}

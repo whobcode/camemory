@@ -1,0 +1,1227 @@
+import { $, api, toast, wsUrl, fmtBytes, fmtDuration } from "./util.js";
+import { NightVision } from "./night.js";
+import { PartUploader } from "./upload.js";
+import { LiveFX, FX_DEFAULTS } from "./live-fx.js";
+import { LENSES, AVATARS } from "./lenses.js";
+import { FILTERS } from "./edit-gl.js";
+import { REACTIONS } from "./edit-overlays.js";
+import { PacketPlayer, packetTag, TALK_PACKET } from "./audio-net.js";
+import { OthersView } from "./others.js";
+
+// Live stream presets. `audio` is the sample rate of the live sound (IMA ADPCM: 4 bits per sample).
+const QUALITY = {
+  low: { w: 480, fps: 8, q: 0.5, audio: 16000 },
+  standard: { w: 640, fps: 12, q: 0.6, audio: 24000 },
+  high: { w: 960, fps: 15, q: 0.62, audio: 24000 },
+  hd: { w: 1280, fps: 15, q: 0.68, audio: 24000 },
+};
+const VIDEO_BITRATE = { 480: 1_200_000, 720: 2_500_000, 1080: 5_000_000 };
+
+const preview = $("#preview");
+const sel = {
+  camera: $("#sel-camera"),
+  mic: $("#sel-mic"),
+  res: $("#sel-res"),
+  quality: $("#sel-quality"),
+  tl: $("#sel-tl"),
+};
+
+// A detached <video> feeds captures and the live stream, so they keep working
+// while another page of the app is showing.
+const source = document.createElement("video");
+source.muted = true;
+source.playsInline = true;
+
+let stream = null;
+let starting = null;
+let frameType = "image/jpeg";
+let wakeLock = null;
+let statusText = "";
+
+const live = { want: false, ws: null, retry: 0, retryTimer: null, encoding: false, viewers: 0, total: 0, cameras: 0, frames: 0, bytes: 0, camId: null, canvas: document.createElement("canvas") };
+let rec = null;
+let tlSeconds = 0;
+let tlFailures = 0;
+
+// Lets Live pages in this browser (this tab or others) know this computer is the camera,
+// so they don't play its sound back into the microphone.
+const channel = "BroadcastChannel" in self ? new BroadcastChannel("camemory") : null;
+const pageId = crypto.randomUUID();
+let announced = false;
+function announce(force = false) {
+  if (!channel || (!force && announced === live.want)) return;
+  announced = live.want;
+  channel.postMessage({ type: "studio", id: pageId, live: live.want });
+}
+if (channel) channel.onmessage = (e) => e.data?.type === "who" && live.want && announce(true);
+addEventListener("pagehide", () => channel?.postMessage({ type: "studio", id: pageId, live: false }));
+
+// ---------- Timers that keep running in background tabs ----------
+const timerWorker = new Worker(URL.createObjectURL(new Blob([
+  "const t={};onmessage=({data:{id,ms}})=>{clearInterval(t[id]);delete t[id];if(ms>0)t[id]=setInterval(()=>postMessage(id),ms)}",
+], { type: "text/javascript" })));
+const timerFns = {};
+timerWorker.onmessage = (e) => timerFns[e.data]?.();
+const timers = {
+  set(id, ms, fn) { timerFns[id] = fn; timerWorker.postMessage({ id, ms }); },
+  clear(id) { delete timerFns[id]; timerWorker.postMessage({ id, ms: 0 }); },
+};
+
+// ---------- Settings ----------
+const settings = (() => {
+  try { return JSON.parse(localStorage.getItem("camemory.studio") ?? "{}"); } catch { return {}; }
+})();
+const fxOpts = { ...FX_DEFAULTS, ...(settings.fx ?? {}) };
+function saveSettings() {
+  Object.assign(settings, {
+    cameraId: sel.camera.value, micId: sel.mic.value, res: sel.res.value,
+    quality: sel.quality.value, mirror: $("#chk-mirror").checked, awake: $("#chk-awake").checked,
+    sound: $("#chk-sound").checked, talk: $("#chk-talk").checked, react: $("#chk-react").checked,
+    talkVolume: $("#talk-vol").value, name: $("#cam-name").value.trim(),
+    night: nightWanted, nightBrightness: $("#night-bright").value, nightNoise: $("#night-noise").value, nightLook: $("#night-look").value,
+    fx: fxOpts,
+  });
+  try { localStorage.setItem("camemory.studio", JSON.stringify(settings)); } catch {}
+}
+if (settings.res) sel.res.value = settings.res;
+if (settings.quality) sel.quality.value = settings.quality;
+if (settings.mirror === false) $("#chk-mirror").checked = false;
+if (settings.awake === false) $("#chk-awake").checked = false;
+if (settings.sound === false) $("#chk-sound").checked = false;
+if (settings.talk === false) $("#chk-talk").checked = false;
+if (settings.react === false) $("#chk-react").checked = false;
+if (settings.talkVolume) $("#talk-vol").value = settings.talkVolume;
+if (settings.name) $("#cam-name").value = settings.name;
+if (settings.nightBrightness) $("#night-bright").value = settings.nightBrightness;
+if (settings.nightNoise) $("#night-noise").value = settings.nightNoise;
+if (settings.nightLook) $("#night-look").value = settings.nightLook;
+const mirrored = [preview, $("#preview-night"), $("#preview-fx")];
+for (const el of mirrored) el.classList.toggle("mirror", $("#chk-mirror").checked);
+
+// ---------- Helpers ----------
+const videoReady = () => !!stream && source.readyState >= 2 && source.videoWidth > 0;
+const toBlob = (canvas, type, q) => new Promise((res) => canvas.toBlob(res, type, q));
+
+/** What Studio shows and sends: the camera, night-processed and with effects as chosen. */
+function picture() {
+  if (fx?.ready) return fx.canvas;
+  if (nightActive()) return night.canvas;
+  return source;
+}
+
+/** Draws the current picture into `canvas`, at most `maxW` wide. */
+function drawTo(canvas, maxW) {
+  const src = picture();
+  const sw = src === source ? source.videoWidth : src.width;
+  const sh = src === source ? source.videoHeight : src.height;
+  const w = Math.min(sw, maxW);
+  const h = Math.round((w * sh) / sw);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  canvas.getContext("2d").drawImage(src, 0, 0, w, h);
+  return canvas;
+}
+
+// ---------- Picture pipeline (night mode and effects) ----------
+// Runs from the worker timer so it keeps going while this tab is in the background.
+let night = null; // NightVision, created the first time night mode is turned on
+let nightWanted = false;
+const nightActive = () => nightWanted && !!night?.ready;
+let fx = null; // LiveFX, created the first time an effect is used or a recording starts
+let pipeRunning = false;
+let tickN = 0;
+let fxShown = false;
+// Effects slow down (fewer frames per second) on a slow computer, instead of starving the
+// live stream and the rest of the page.
+let pipeMs = 33;
+let pipeCost = 0;
+
+function ensureFx() {
+  if (!fx) {
+    fx = new LiveFX($("#preview-fx"));
+    fx.set(fxOpts);
+    fx.onChange = () => updateUI();
+  }
+  return fx;
+}
+
+// Notices when the camera stops sending pictures during a recording (another app took it,
+// the computer slept, a USB camera came loose), so it doesn't silently record a frozen frame.
+const stall = { last: -1, since: 0, warned: false };
+function checkStall(now) {
+  if (!rec || rec.starting) {
+    stall.last = -1;
+    stall.warned = false;
+    return;
+  }
+  if (source.currentTime !== stall.last) {
+    stall.last = source.currentTime;
+    stall.since = now;
+    if (stall.warned) {
+      stall.warned = false;
+      toast("The camera is sending pictures again", "ok");
+    }
+  } else if (!stall.warned && now - stall.since > 4000) {
+    stall.warned = true;
+    toast("The camera stopped sending pictures, so the recording is frozen. Check that no other app is using it.", "error", 10000);
+    notifyViewers("The camera stopped sending pictures", "error");
+  }
+}
+
+function tick() {
+  if (!stream) return;
+  const t0 = performance.now();
+  checkStall(t0);
+  if (nightWanted && night) night.render();
+  if (fx?.active) fx.render(nightActive() ? night.canvas : source);
+  pipeCost = pipeCost * 0.85 + (performance.now() - t0) * 0.15;
+  const want = Math.round(Math.min(125, Math.max(33, pipeCost * 2)));
+  if (Math.abs(want - pipeMs) >= 8) {
+    pipeMs = want;
+    if (pipeRunning) timers.set("pipe", pipeMs, tick);
+  }
+  if (!!fx?.wanted !== fxShown) syncPipeline();
+  if (++tickN % 15 === 0) {
+    renderNightChip();
+    renderFxChip();
+  }
+}
+
+function syncPipeline() {
+  const need = !!stream && (nightWanted || !!fx?.active);
+  if (need && !pipeRunning) timers.set("pipe", pipeMs, tick);
+  else if (!need && pipeRunning) timers.clear("pipe");
+  pipeRunning = need;
+  fxShown = !!fx?.wanted;
+  if (fx && !fx.active) fx.drawn = false;
+  $("#preview-fx").hidden = !fxShown;
+  $("#preview-night").hidden = !nightWanted || fxShown;
+  $("#studio-stage").classList.toggle("processed", nightWanted || fxShown);
+  renderFxChip();
+}
+
+function nightOptions() {
+  return { brightness: Number($("#night-bright").value), noise: $("#night-noise").value, look: $("#night-look").value };
+}
+
+function setNight(on) {
+  if (on && !night) {
+    try {
+      night = new NightVision(source, $("#preview-night"));
+    } catch (err) {
+      toast(`Night mode isn't available in this browser: ${err.message}`, "error", 6000);
+      on = false;
+    }
+  }
+  nightWanted = on;
+  if (on) {
+    night.set(nightOptions());
+    night.reset();
+    night.render();
+  }
+  $("#chk-night").checked = on;
+  $("#night-opts").hidden = !on;
+  syncPipeline();
+  saveSettings();
+  sendState();
+  updateUI();
+}
+
+function renderNightChip() {
+  const chip = $("#st-night");
+  chip.hidden = !nightActive();
+  if (night) chip.textContent = night.gain >= 1.5 ? `Night · ${Math.round(night.gain)}× brighter` : "Night";
+}
+
+function renderFxChip() {
+  const chip = $("#st-fx");
+  const text = fx?.wanted && stream ? fx.hint : "";
+  chip.hidden = !text;
+  chip.textContent = text;
+}
+
+/** Applies effect settings (from the panel, or saved). */
+function setFx(patch) {
+  Object.assign(fxOpts, patch);
+  if (patch.lens && patch.lens !== "none") fxOpts.avatar = "none";
+  if (patch.avatar && patch.avatar !== "none") fxOpts.lens = "none";
+  const f = ensureFx();
+  f.set(fxOpts);
+  syncPipeline();
+  renderFxPanel();
+  saveSettings();
+}
+
+function playReaction(kind) {
+  if (!REACTIONS[kind]) return;
+  ensureFx().react(kind);
+  syncPipeline();
+}
+
+// ---------- Effects panel ----------
+function fxButton(item, on, onClick) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = on ? "on" : "";
+  b.title = item.name;
+  b.innerHTML = `<span class="big"></span><span class="name"></span>`;
+  b.querySelector(".big").textContent = item.icon;
+  b.querySelector(".name").textContent = item.name;
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+function renderFxPanel() {
+  $("#fx-lenses").replaceChildren(...LENSES.map((l) => fxButton(l, fxOpts.lens === l.id, () => setFx({ lens: l.id }))));
+  $("#fx-avatars").replaceChildren(...AVATARS.map((a) => fxButton(a, fxOpts.avatar === a.id, () => setFx({ avatar: a.id }))));
+  $("#fx-backdrop-row").hidden = fxOpts.avatar === "none";
+  $("#fx-backdrop").checked = fxOpts.backdrop;
+  $("#fx-frame").checked = fxOpts.frame;
+  $("#fx-portrait").value = fxOpts.portrait;
+  $("#fx-filter").value = fxOpts.filter;
+  $("#fx-off").disabled = !fx?.effects;
+  renderDock();
+}
+
+// ---------- Settings dock and drawer ----------
+// The settings are tucked behind a row of buttons under your box. A button opens its panel
+// (beside your box on a wide screen, right under the buttons on a narrow one); pressing it
+// again, ✕ or Esc puts it away. ✨ and 🌙 on the box itself open Effects and Night too.
+let pane = null;
+
+function showPane(name) {
+  pane = name;
+  const drawer = $("#st-drawer");
+  drawer.hidden = !pane;
+  $("#studio").classList.toggle("drawer-open", !!pane);
+  for (const p of drawer.querySelectorAll(".st-pane")) p.hidden = p.dataset.pane !== pane;
+  if (pane) $("#st-drawer-title").textContent = drawer.querySelector(`.st-pane[data-pane="${pane}"]`)?.dataset.title ?? "";
+  for (const b of document.querySelectorAll("#view-studio button[data-pane]")) {
+    b.classList.toggle("on", b.dataset.pane === pane);
+    b.setAttribute("aria-expanded", String(b.dataset.pane === pane));
+  }
+  if (pane && matchMedia("(max-width: 960px)").matches) drawer.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+document.querySelector("#view-studio").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-pane]");
+  if (b) showPane(pane === b.dataset.pane ? null : b.dataset.pane);
+});
+$("#st-drawer-close").addEventListener("click", () => showPane(null));
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || !pane || $("#view-studio").hidden) return;
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) && e.target.type !== "checkbox") return;
+  showPane(null);
+});
+$("#st-name").addEventListener("click", () => {
+  showPane("stream");
+  const input = $("#cam-name");
+  input.focus();
+  input.select();
+});
+
+/** One-line summaries on the dock buttons, so you can see what's on without opening them. */
+function renderDock() {
+  const set = (name, text, on) => {
+    const b = $(`#st-dock button[data-pane="${name}"]`);
+    $(`#dock-${name}`).textContent = text;
+    b.classList.toggle("set", !!on);
+  };
+  const lens = LENSES.find((l) => l.id === fxOpts.lens);
+  const avatar = AVATARS.find((a) => a.id === fxOpts.avatar);
+  const fxBits = [
+    fxOpts.lens !== "none" && lens?.name,
+    fxOpts.avatar !== "none" && avatar?.name,
+    fxOpts.frame && "Auto-frame",
+    fxOpts.portrait !== "off" && $("#fx-portrait").selectedOptions[0]?.text,
+    fxOpts.filter !== "none" && $("#fx-filter").selectedOptions[0]?.text,
+  ].filter(Boolean);
+  set("effects", fxBits.length ? fxBits.join(" · ") : "Off", fxBits.length);
+  set("camera", `${sel.res.value}p${sel.mic.value === "none" ? " · no mic" : ""}`, false);
+  const micOn = $("#chk-sound").checked && sel.mic.value !== "none";
+  set("sound", micOn ? "Mic on" : "Mic off", micOn);
+  set("night", nightWanted ? "On" : "Off", nightWanted);
+  set("stream", sel.quality.selectedOptions[0]?.text.split(" ·")[0] ?? "", false);
+  set("timelapse", tlSeconds ? `Every ${sel.tl.selectedOptions[0]?.text ?? ""}` : "Off", tlSeconds);
+  $("#st-name .label").textContent = cameraName();
+  for (const b of document.querySelectorAll("#studio-stage button[data-pane]")) {
+    b.classList.toggle("lit", b.dataset.pane === "night" ? nightWanted : fxBits.length > 0);
+  }
+}
+
+// ---------- Everyone else who's live ----------
+const others = new OthersView($("#st-others"), $("#st-others-grid"), {
+  ownId: () => (live.want ? live.camId : null),
+  isLiveHere: () => live.want && !!sound.node,
+  onCount: (n) => {
+    $("#st-others-title").textContent = n === 1 ? "Also live" : `Also live · ${n}`;
+    $("#studio").classList.toggle("has-others", n > 0);
+  },
+  onOpen: (cam) => {
+    if (!cam) return;
+    try { localStorage.setItem("camemory.live", JSON.stringify({ mode: "single", focus: cam.id })); } catch {}
+    history.pushState({}, "", "/");
+    dispatchEvent(new PopStateEvent("popstate"));
+  },
+});
+
+$("#fx-filter").replaceChildren(...FILTERS.map((f) => new Option(f.name, f.id)));
+$("#fx-react").replaceChildren(...Object.entries(REACTIONS).map(([kind, r]) => {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.title = r.name;
+  b.setAttribute("aria-label", r.name);
+  b.textContent = r.icon;
+  b.addEventListener("click", () => playReaction(kind));
+  return b;
+}));
+$("#fx-backdrop").addEventListener("change", (e) => setFx({ backdrop: e.target.checked }));
+$("#fx-frame").addEventListener("change", (e) => setFx({ frame: e.target.checked }));
+$("#fx-portrait").addEventListener("change", (e) => setFx({ portrait: e.target.value }));
+$("#fx-filter").addEventListener("change", (e) => setFx({ filter: e.target.value }));
+$("#fx-off").addEventListener("click", () => setFx({ ...FX_DEFAULTS }));
+
+const makeThumb = (from) => {
+  const c = document.createElement("canvas");
+  c.width = Math.min(480, from.width);
+  c.height = Math.round((c.width * from.height) / from.width);
+  c.getContext("2d").drawImage(from, 0, 0, c.width, c.height);
+  return toBlob(c, "image/jpeg", 0.72);
+};
+
+function flash() {
+  const f = $("#flash");
+  f.classList.remove("go");
+  void f.offsetWidth;
+  f.classList.add("go");
+}
+
+function setStatus(text) {
+  statusText = text;
+  renderStatus();
+}
+
+function notifyViewers(text, level = "info") {
+  if (live.ws?.readyState === WebSocket.OPEN) live.ws.send(JSON.stringify({ type: "event", text, level }));
+}
+
+// ---------- Recent items (edit or delete right from Studio) ----------
+let recentTimer = null;
+function addRecent() {
+  clearTimeout(recentTimer);
+  recentTimer = setTimeout(refreshRecent, 300);
+}
+
+async function refreshRecent() {
+  let items;
+  try {
+    ({ items } = await api("/api/media?limit=12"));
+  } catch {
+    return;
+  }
+  const strip = $("#recent-strip");
+  strip.replaceChildren(...items.map((item) => {
+    const tile = document.createElement("div");
+    tile.className = "tile";
+    tile.dataset.id = item.id;
+    const open = document.createElement("a");
+    open.href = `/edit/${item.id}`;
+    open.dataset.link = "";
+    open.className = "tile-open";
+    open.title = "Edit";
+    if (item.hasThumb || item.kind === "photo") {
+      const img = new Image();
+      img.loading = "lazy";
+      img.src = `/api/media/${item.id}/${item.hasThumb ? "thumb" : "file"}`;
+      img.alt = item.kind === "video" ? "Recording" : "Photo";
+      open.append(img);
+    } else {
+      open.textContent = "Video";
+    }
+    if (item.kind === "video") {
+      const b = document.createElement("span");
+      b.className = "tile-badge";
+      b.textContent = item.durationMs ? fmtDuration(item.durationMs) : "Video";
+      open.append(b);
+    }
+    const del = document.createElement("button");
+    del.className = "tile-del owner-only";
+    del.type = "button";
+    del.setAttribute("aria-label", "Delete");
+    del.title = "Delete";
+    del.textContent = "×";
+    tile.append(open, del);
+    return tile;
+  }));
+  $("#recent").hidden = items.length === 0;
+}
+
+(async () => {
+  const c = document.createElement("canvas");
+  c.width = c.height = 8;
+  const b = await toBlob(c, "image/webp", 0.5);
+  if (b?.type === "image/webp") frameType = "image/webp";
+})();
+
+// ---------- Camera ----------
+async function listDevices() {
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const cams = devices.filter((d) => d.kind === "videoinput");
+  const mics = devices.filter((d) => d.kind === "audioinput");
+  const fill = (select, list, extra, wanted) => {
+    select.replaceChildren(...extra.map(([v, t]) => new Option(t, v)), ...list.map((d, i) => new Option(d.label || `Device ${i + 1}`, d.deviceId)));
+    if ([...select.options].some((o) => o.value === wanted)) select.value = wanted;
+  };
+  const camNow = stream?.getVideoTracks()[0]?.getSettings().deviceId;
+  const micNow = stream?.getAudioTracks()[0]?.getSettings().deviceId;
+  fill(sel.camera, cams, [], camNow ?? settings.cameraId);
+  fill(sel.mic, mics, [["none", "No audio"]], stream && !micNow ? "none" : micNow ?? settings.micId);
+}
+
+async function startCamera() {
+  if (starting) return starting;
+  starting = (async () => {
+    const res = Number(sel.res.value) || 720;
+    const camId = sel.camera.value || settings.cameraId;
+    const micId = sel.mic.value || settings.micId;
+    const video = {
+      width: { ideal: Math.round((res * 16) / 9) },
+      height: { ideal: res },
+      frameRate: { ideal: 30 },
+      ...(camId ? { deviceId: { ideal: camId } } : {}),
+    };
+    const audio = micId === "none" ? false : { echoCancellation: true, noiseSuppression: true, ...(micId ? { deviceId: { ideal: micId } } : {}) };
+    $("#camera-title").textContent = "Starting camera…";
+    $("#camera-start").hidden = true;
+    let next;
+    try {
+      next = await navigator.mediaDevices.getUserMedia({ video, audio });
+    } catch (err) {
+      if (audio && err.name !== "NotAllowedError") {
+        next = await navigator.mediaDevices.getUserMedia({ video, audio: false }).catch(() => null);
+      }
+      if (!next) {
+        $("#camera-title").textContent = "Couldn't open the camera";
+        $("#camera-msg").textContent = err.name === "NotAllowedError"
+          ? "Camera access was blocked. Allow it in the browser's site settings, then try again."
+          : `${err.message || err.name}`;
+        $("#camera-start").hidden = false;
+        $("#camera-start").textContent = "Try again";
+        throw err;
+      }
+    }
+    stream?.getTracks().forEach((t) => t.stop());
+    stream = next;
+    preview.srcObject = stream;
+    source.srcObject = stream;
+    await Promise.all([preview.play().catch(() => {}), source.play().catch(() => {})]);
+    const vt = stream.getVideoTracks()[0];
+    vt.addEventListener("ended", () => {
+      if (stream?.getVideoTracks()[0] !== vt) return;
+      toast("The camera was disconnected", "error");
+      if (rec) stopRecording();
+      stream = null;
+      syncPipeline();
+      updateUI();
+    });
+    $("#camera-off").hidden = true;
+    night?.reset();
+    await listDevices();
+    $("#cam-name").placeholder = defaultName();
+    saveSettings();
+    syncPipeline();
+    sendMeta();
+    syncSound();
+    updateUI();
+  })();
+  try {
+    await starting;
+  } finally {
+    starting = null;
+  }
+}
+
+function stopCamera() {
+  stream?.getTracks().forEach((t) => t.stop());
+  stream = null;
+  preview.srcObject = null;
+  source.srcObject = null;
+  syncPipeline();
+  $("#camera-off").hidden = false;
+  $("#camera-title").textContent = "Camera is off";
+  $("#camera-start").hidden = false;
+  $("#camera-start").textContent = "Turn on camera";
+}
+
+// ---------- Photo ----------
+async function capture(src = "manual") {
+  if (!videoReady()) throw new Error("Camera isn't ready");
+  flash();
+  const full = drawTo(document.createElement("canvas"), Infinity);
+  const [blob, thumb] = await Promise.all([toBlob(full, "image/jpeg", 0.92), makeThumb(full)]);
+  const fd = new FormData();
+  fd.append("file", blob, "photo.jpg");
+  fd.append("thumb", thumb, "thumb.jpg");
+  fd.append("width", full.width);
+  fd.append("height", full.height);
+  fd.append("source", src);
+  const item = await api("/api/captures", { method: "POST", body: fd });
+  addRecent(item);
+  return item;
+}
+
+// ---------- Recording (uploaded to R2 in parts while recording) ----------
+function pickMime(hasAudio) {
+  const list = hasAudio
+    ? ["video/mp4;codecs=avc1,mp4a.40.2", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"]
+    : ["video/mp4;codecs=avc1", "video/mp4", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
+  return list.find((m) => MediaRecorder.isTypeSupported(m)) ?? "";
+}
+
+async function startRecording(src = "manual") {
+  if (rec || !videoReady()) return;
+  const hasAudio = stream.getAudioTracks().length > 0;
+  const mimeType = pickMime(hasAudio);
+  if (!mimeType) throw new Error("This browser can't record video");
+  rec = { starting: true, startedAt: Date.now() };
+  updateUI();
+  try {
+    // Record what Studio shows (effects and night mode included), so they can be
+    // switched on and off while recording.
+    const f = ensureFx();
+    f.hold = true;
+    f.render(nightActive() ? night.canvas : source);
+    syncPipeline();
+    const still = drawTo(document.createElement("canvas"), Infinity);
+    const fd = new FormData();
+    fd.append("mime", mimeType);
+    fd.append("width", still.width);
+    fd.append("height", still.height);
+    fd.append("source", src);
+    fd.append("thumb", await makeThumb(still), "thumb.jpg");
+    const { id, partSize } = await api("/api/recordings", { method: "POST", body: fd });
+    const canvasTrack = f.canvas.captureStream(30).getVideoTracks()[0];
+    const recorder = new MediaRecorder(new MediaStream([canvasTrack, ...stream.getAudioTracks()]), {
+      mimeType,
+      videoBitsPerSecond: VIDEO_BITRATE[sel.res.value] ?? 2_500_000,
+      audioBitsPerSecond: 128_000,
+    });
+    const upload = new PartUploader(id, partSize, renderStatus);
+    recorder.ondataavailable = (e) => upload.push(e.data);
+    recorder.onerror = (e) => {
+      toast(`Recorder error: ${e.error?.message ?? "unknown"}`, "error");
+      stopRecording();
+    };
+    recorder.start(1000);
+    rec = { id, recorder, upload, startedAt: Date.now(), canvasTrack };
+    timers.set("rec", 1000, () => updateUI());
+    flash();
+    updateUI();
+    sendState();
+  } catch (err) {
+    rec = null;
+    if (fx) fx.hold = false;
+    syncPipeline();
+    updateUI();
+    throw err;
+  }
+}
+
+async function stopRecording() {
+  if (!rec || rec.starting || rec.stopping) return;
+  const r = rec;
+  r.stopping = true;
+  await new Promise((res) => {
+    if (r.recorder.state === "inactive") return res();
+    r.recorder.addEventListener("stop", res, { once: true });
+    r.recorder.stop();
+  });
+  r.canvasTrack?.stop();
+  const durationMs = Date.now() - r.startedAt;
+  rec = null;
+  if (fx) fx.hold = false;
+  syncPipeline();
+  timers.clear("rec");
+  updateUI();
+  sendState();
+  setStatus("Saving recording…");
+  try {
+    const item = await r.upload.finish(durationMs);
+    if (item) {
+      addRecent(item);
+      toast(`Recording saved (${fmtDuration(durationMs)})`, "ok");
+      notifyViewers("Recording saved to the library");
+    }
+  } catch (err) {
+    if (err.item) addRecent(err.item);
+    toast(`Some of the recording didn't upload: ${err.message}`, "error", 8000);
+  } finally {
+    setStatus("");
+  }
+}
+
+// ---------- Live ----------
+function defaultName() {
+  const label = sel.camera.selectedOptions[0]?.text || stream?.getVideoTracks()[0]?.label || "";
+  return label.replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i, "").replace(/^Device \d+$/, "").trim().slice(0, 40) || "Camera";
+}
+const cameraName = () => $("#cam-name").value.trim().slice(0, 40) || defaultName();
+
+/** Stable id for this device + webcam, so a reload takes back the same spot on the Live page. */
+async function cameraId() {
+  let device = "";
+  try {
+    device = localStorage.getItem("camemory.device") ?? "";
+    if (!device) localStorage.setItem("camemory.device", (device = crypto.randomUUID()));
+  } catch {
+    device = pageId;
+  }
+  const cam = stream?.getVideoTracks()[0]?.getSettings().deviceId ?? sel.camera.value ?? "";
+  try {
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${device}|${cam}`));
+    return [...new Uint8Array(hash).slice(0, 8)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return device.replace(/[^0-9a-z]/g, "").slice(0, 16) || "main";
+  }
+}
+
+function sendMeta() {
+  if (live.ws?.readyState !== WebSocket.OPEN) return;
+  const q = QUALITY[sel.quality.value] ?? QUALITY.standard;
+  const w = Math.min(source.videoWidth || q.w, q.w);
+  const h = source.videoWidth ? Math.round((w * source.videoHeight) / source.videoWidth) : null;
+  const audio = sound.node ? { codec: "ima-adpcm", rate: sound.rate } : null;
+  live.ws.send(JSON.stringify({ type: "meta", meta: { mime: frameType, width: w, height: h, fps: q.fps, audio, name: cameraName() } }));
+}
+
+// ---------- Live sound ----------
+// The mic is encoded on the audio thread (mic-worklet.js) and sent over the same
+// WebSocket as the frames. Viewers only receive it after they turn sound on.
+const sound = { ctx: null, ready: null, node: null, src: null, duck: null, sink: null, track: null, rate: 0, level: 0, queue: Promise.resolve() };
+
+/** Creates or resumes the AudioContext. Call from a click so the browser lets it run. */
+function primeAudio() {
+  if (!sound.ctx) {
+    try {
+      sound.ctx = new AudioContext();
+    } catch {
+      return;
+    }
+    sound.ready = sound.ctx.audioWorklet.addModule("/js/mic-worklet.js");
+    sound.ctx.addEventListener("statechange", () => updateUI());
+  }
+  if (sound.ctx.state !== "running") sound.ctx.resume().catch(() => {});
+}
+
+function wantSound() {
+  return live.ws?.readyState === WebSocket.OPEN && $("#chk-sound").checked && !!stream?.getAudioTracks()[0];
+}
+
+function teardownSound() {
+  if (!sound.node) return;
+  sound.node.port.onmessage = null;
+  sound.node.port.postMessage("stop");
+  for (const n of [sound.src, sound.duck, sound.node, sound.sink]) n.disconnect();
+  Object.assign(sound, { node: null, src: null, duck: null, sink: null, track: null, rate: 0, level: 0 });
+}
+
+async function applySound() {
+  const track = wantSound() ? stream.getAudioTracks()[0] : null;
+  const rate = (QUALITY[sel.quality.value] ?? QUALITY.standard).audio;
+  if (track && sound.track === track && sound.rate === rate) return;
+  const had = !!sound.node;
+  teardownSound();
+  if (!track) {
+    // Stay running while live: viewers' voices play through it.
+    if (sound.ctx?.state === "running" && !live.want) sound.ctx.suspend().catch(() => {});
+    if (had) sendMeta();
+    updateUI();
+    return;
+  }
+  primeAudio();
+  if (!sound.ctx) throw new Error("this browser can't process audio");
+  await sound.ready;
+  if (!wantSound() || stream.getAudioTracks()[0] !== track) return applySound();
+  const node = new AudioWorkletNode(sound.ctx, "mic-encoder", {
+    numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+    processorOptions: { rate, packetMs: 60 },
+  });
+  node.port.onmessage = ({ data }) => {
+    const ws = live.ws;
+    if (ws?.readyState === WebSocket.OPEN && ws.bufferedAmount < 2_000_000) {
+      ws.send(data.packet);
+      live.bytes += data.packet.byteLength;
+    }
+    sound.level = Math.max(data.peak, sound.level * 0.75);
+    const db = sound.level > 0 ? 20 * Math.log10(sound.level) : -100;
+    $("#st-sound").style.setProperty("--level", String(Math.max(0, Math.min(1, (db + 54) / 54))));
+  };
+  const src = sound.ctx.createMediaStreamSource(new MediaStream([track]));
+  // Turned down while a viewer's voice plays on the speakers, so it isn't sent back out.
+  const duck = sound.ctx.createGain();
+  // The encoder has to be connected to the speakers to run, so route it through silence.
+  const sink = sound.ctx.createGain();
+  sink.gain.value = 0;
+  src.connect(duck);
+  duck.connect(node);
+  node.connect(sink);
+  sink.connect(sound.ctx.destination);
+  Object.assign(sound, { node, src, duck, sink, track, rate });
+  if (sound.ctx.state !== "running") sound.ctx.resume().catch(() => {});
+  sendMeta();
+  updateUI();
+}
+
+function syncSound() {
+  sound.queue = sound.queue.then(applySound).catch((err) => {
+    teardownSound();
+    toast(`Live sound isn't working: ${err.message}`, "error", 6000);
+    updateUI();
+  });
+  return sound.queue;
+}
+
+// ---------- Talk back (viewers' voices on this computer's speakers) ----------
+const talkback = { out: null, players: new Map(), voices: new Map(), until: 0, ducked: false };
+
+function duckMic(on) {
+  if (talkback.ducked === on) return;
+  talkback.ducked = on;
+  const g = sound.duck?.gain;
+  if (g) g.setTargetAtTime(on ? 0.25 : 1, sound.ctx.currentTime, on ? 0.02 : 0.25);
+  if (on) {
+    timers.set("duck", 100, () => {
+      if (!sound.ctx || sound.ctx.currentTime > talkback.until + 0.35) {
+        timers.clear("duck");
+        duckMic(false);
+      }
+    });
+  }
+}
+
+function playTalk(buf) {
+  if (!$("#chk-talk").checked) return;
+  if (!sound.ctx) primeAudio();
+  const ctx = sound.ctx;
+  if (!ctx) return;
+  if (ctx.state !== "running") {
+    ctx.resume().catch(() => {});
+    return;
+  }
+  if (!talkback.out) {
+    talkback.out = ctx.createGain();
+    talkback.out.connect(ctx.destination);
+  }
+  talkback.out.gain.value = Number($("#talk-vol").value) / 100;
+  const id = packetTag(buf);
+  let p = talkback.players.get(id);
+  if (!p) talkback.players.set(id, (p = new PacketPlayer(ctx, talkback.out, { min: 0.12, max: 0.5 })));
+  const end = p.play(buf);
+  if (end) {
+    talkback.until = Math.max(talkback.until, end);
+    duckMic(true);
+  }
+}
+
+function renderTalkChip() {
+  const chip = $("#st-talk");
+  const n = talkback.voices.size;
+  chip.hidden = !n;
+  if (!n) return;
+  const blocked = sound.ctx?.state !== "running";
+  const who = n > 1 ? `${n} people talking` : [...talkback.voices.values()][0].owner ? "Owner talking" : "Viewer talking";
+  chip.classList.toggle("paused", blocked);
+  chip.textContent = blocked ? `${who} · click to hear` : who;
+}
+
+// The browser may pause audio until the page is clicked again (e.g. after sleep).
+document.addEventListener("pointerdown", () => {
+  if ((sound.node || talkback.voices.size || live.want) && sound.ctx && sound.ctx.state !== "running") sound.ctx.resume().catch(() => {});
+});
+
+function sendState() {
+  if (live.ws?.readyState !== WebSocket.OPEN) return;
+  live.ws.send(JSON.stringify({
+    type: "state",
+    state: {
+      recording: !!rec && !rec.starting, recStartedAt: rec?.startedAt ?? null, timelapse: tlSeconds || null, night: nightWanted,
+      talk: $("#chk-talk").checked, reactions: $("#chk-react").checked,
+    },
+  }));
+}
+
+async function sendFrame() {
+  const ws = live.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN || live.encoding || !videoReady()) return;
+  if (ws.bufferedAmount > 1_000_000) return; // uplink is behind: drop this frame
+  live.encoding = true;
+  try {
+    const q = QUALITY[sel.quality.value] ?? QUALITY.standard;
+    const blob = await toBlob(drawTo(live.canvas, q.w), frameType, q.q);
+    if (blob && ws.readyState === WebSocket.OPEN) {
+      ws.send(blob);
+      live.frames++;
+      live.bytes += blob.size;
+    }
+  } finally {
+    live.encoding = false;
+  }
+}
+
+function startFrameTimer() {
+  const q = QUALITY[sel.quality.value] ?? QUALITY.standard;
+  timers.set("frame", Math.round(1000 / q.fps), sendFrame);
+}
+
+function connectLive() {
+  clearTimeout(live.retryTimer);
+  const ws = new WebSocket(wsUrl(`/api/live/ws?role=broadcaster&cam=${live.camId ?? "main"}`));
+  ws.binaryType = "arraybuffer";
+  live.ws = ws;
+  let opened = false;
+  ws.onopen = () => {
+    opened = true;
+    live.retry = 0;
+    sendMeta();
+    sendState();
+    syncSound();
+    startFrameTimer();
+    timers.set("live-stats", 1000, renderStats);
+    updateUI();
+  };
+  ws.onmessage = (e) => {
+    if (typeof e.data !== "string") {
+      if (e.data.byteLength > 16 && new Uint8Array(e.data, 0, 1)[0] === TALK_PACKET) playTalk(e.data);
+      return;
+    }
+    const msg = JSON.parse(e.data);
+    if (msg.type === "viewers") {
+      live.viewers = msg.count;
+      live.total = msg.total ?? msg.count;
+      live.cameras = msg.cameras ?? 1;
+      updateUI();
+    } else if (msg.type === "command") {
+      handleCommand(msg.cmd);
+    } else if (msg.type === "talk") {
+      if (msg.on) talkback.voices.set(msg.voice, { owner: !!msg.owner });
+      else {
+        talkback.voices.delete(msg.voice);
+        talkback.players.delete(msg.voice);
+      }
+      renderTalkChip();
+    } else if (msg.type === "react") {
+      if ($("#chk-react").checked) playReaction(msg.kind);
+    } else if (msg.type === "replaced") {
+      live.want = false;
+    }
+  };
+  ws.onclose = (e) => {
+    if (live.ws !== ws) return;
+    live.ws = null;
+    timers.clear("frame");
+    timers.clear("live-stats");
+    talkback.voices.clear();
+    renderTalkChip();
+    if (e.code === 4000) {
+      live.want = false;
+      toast("Another Studio window on this device took over this camera's live stream", "error", 6000);
+    } else if (e.code === 4002) {
+      live.want = false;
+      toast(e.reason || "Too many cameras are live", "error", 6000);
+    }
+    // Signed out (passwords changed)? api() then shows the sign-in screen. Studio keeps
+    // retrying in the background and goes live again once you sign back in.
+    // Refused, or the account was signed out or removed: the app checks who we are now.
+    if (!opened || e.code === 4001) dispatchEvent(new Event("unauthorized"));
+    if (live.want) {
+      setStatus("Live connection lost, reconnecting…");
+      live.retryTimer = setTimeout(connectLive, Math.min(15000, 1000 * 2 ** live.retry++));
+    }
+    syncSound();
+    updateUI();
+  };
+}
+
+async function goLive() {
+  // Audio starts from this click: the mic for the stream, and the speakers for talk-back.
+  primeAudio();
+  live.want = true;
+  updateUI();
+  live.camId = await cameraId();
+  if (live.want) connectLive();
+  others.refresh();
+  updateUI();
+}
+
+function stopLive() {
+  live.want = false;
+  clearTimeout(live.retryTimer);
+  const ws = live.ws;
+  live.ws = null;
+  timers.clear("frame");
+  timers.clear("live-stats");
+  ws?.close(1000, "stopped");
+  live.viewers = 0;
+  talkback.voices.clear();
+  syncSound();
+  others.refresh();
+  updateUI();
+}
+
+async function handleCommand(cmd) {
+  try {
+    if (cmd === "snapshot") {
+      await capture("remote");
+      notifyViewers("Photo saved to the library");
+    } else if (cmd === "record-start") {
+      await startRecording("remote");
+      notifyViewers("Recording started");
+    } else if (cmd === "record-stop") {
+      await stopRecording();
+    } else if (cmd === "night-on" || cmd === "night-off") {
+      setNight(cmd === "night-on");
+      notifyViewers(nightWanted ? "Night mode on" : "Night mode off");
+    }
+  } catch (err) {
+    notifyViewers(`Camera couldn't do that: ${err.message}`, "error");
+  }
+}
+
+// ---------- Timelapse ----------
+function setTimelapse(seconds) {
+  tlSeconds = seconds;
+  tlFailures = 0;
+  timers.clear("tl");
+  if (seconds > 0) {
+    timers.set("tl", seconds * 1000, async () => {
+      try {
+        await capture("timelapse");
+        tlFailures = 0;
+      } catch (err) {
+        if (tlFailures++ === 0) toast(`Timelapse photo failed: ${err.message}`, "error");
+      }
+    });
+  }
+  sendState();
+  updateUI();
+}
+
+// ---------- Wake lock ----------
+async function syncWakeLock() {
+  const want = $("#chk-awake").checked && isBusy() && document.visibilityState === "visible";
+  if (want && !wakeLock && "wakeLock" in navigator) {
+    try {
+      wakeLock = await navigator.wakeLock.request("screen");
+      wakeLock.addEventListener("release", () => (wakeLock = null));
+    } catch {}
+  } else if (!want && wakeLock) {
+    wakeLock.release().catch(() => {});
+    wakeLock = null;
+  }
+}
+document.addEventListener("visibilitychange", syncWakeLock);
+
+// ---------- UI ----------
+function renderStats() {
+  const el = $("#st-stats");
+  el.hidden = !live.ws;
+  el.textContent = `${live.frames} fps · ${Math.round((live.bytes * 8) / 1000)} kbps`;
+  live.frames = 0;
+  live.bytes = 0;
+}
+
+function renderStatus() {
+  let text = statusText;
+  if (rec?.upload) {
+    const u = rec.upload;
+    text = u.failing
+      ? `Recording · can't reach the server, retrying · ${fmtBytes(u.pending)} waiting to upload`
+      : `Recording · ${fmtBytes(u.uploaded)} saved to the cloud${u.pending ? ` · ${fmtBytes(u.pending)} buffered` : ""}`;
+  }
+  $("#st-status").textContent = text;
+}
+
+function updateUI() {
+  const ready = videoReady() || (!!stream && !starting);
+  const isLive = !!live.ws && live.ws.readyState === WebSocket.OPEN;
+  $("#btn-snap").disabled = !ready;
+  $("#btn-rec").disabled = !ready || !!rec?.starting || !!rec?.stopping;
+  $("#btn-rec").classList.toggle("on", !!rec);
+  $("#btn-rec .label").textContent = rec ? "Stop" : "Record";
+  $("#btn-live").disabled = !ready && !live.want;
+  $("#btn-live").classList.toggle("on", live.want);
+  $("#btn-live .label").textContent = live.want ? (isLive ? "End live" : "Connecting…") : "Go live";
+
+  $("#st-live").hidden = !isLive;
+  $("#st-viewers").hidden = !isLive;
+  $("#st-viewers").textContent = live.cameras > 1 ? `${live.viewers} watching · ${live.cameras} cameras live` : `${live.viewers} watching`;
+  $("#st-rec").hidden = !rec || rec.starting;
+  if (rec && !rec.starting) $("#st-rec").textContent = `Rec ${fmtDuration(Date.now() - rec.startedAt)}`;
+  const sending = isLive && !!sound.node;
+  $("#st-sound").hidden = !sending;
+  $("#st-sound").classList.toggle("paused", sending && sound.ctx?.state !== "running");
+  $("#st-sound .label").textContent = sending && sound.ctx?.state !== "running" ? "Sound paused · click to resume" : "Sound";
+  $("#st-tl").hidden = !tlSeconds;
+  renderNightChip();
+  renderFxChip();
+  renderTalkChip();
+  $("#st-tl").textContent = `Timelapse · every ${sel.tl.selectedOptions[0]?.text ?? ""}`;
+  if (!live.ws) $("#st-stats").hidden = true;
+  $("#talk-opts").hidden = !$("#chk-talk").checked;
+  $("#fx-off").disabled = !fx?.effects;
+
+  for (const s of [sel.camera, sel.mic, sel.res]) s.disabled = !!rec;
+  if (isLive && statusText.startsWith("Live connection")) statusText = "";
+  renderStatus();
+  syncWakeLock();
+  announce();
+  renderDock();
+}
+
+// ---------- Events ----------
+$("#camera-start").addEventListener("click", () => startCamera().catch(() => {}));
+
+$("#btn-snap").addEventListener("click", async () => {
+  try {
+    await capture("manual");
+    toast("Photo saved", "ok", 1800);
+  } catch (err) {
+    toast(`Couldn't save photo: ${err.message}`, "error");
+  }
+});
+
+$("#btn-rec").addEventListener("click", async () => {
+  try {
+    if (rec) await stopRecording();
+    else await startRecording("manual");
+  } catch (err) {
+    toast(`Couldn't start recording: ${err.message}`, "error");
+  }
+});
+
+$("#btn-live").addEventListener("click", () => (live.want ? stopLive() : goLive()));
+
+for (const s of [sel.camera, sel.mic, sel.res]) {
+  s.addEventListener("change", () => {
+    saveSettings();
+    if (stream && !rec) startCamera().catch(() => {});
+  });
+}
+sel.quality.addEventListener("change", () => {
+  saveSettings();
+  if (live.ws?.readyState === WebSocket.OPEN) {
+    sendMeta();
+    startFrameTimer();
+    syncSound();
+  }
+});
+$("#chk-sound").addEventListener("change", (e) => {
+  saveSettings();
+  if (e.target.checked && live.want && stream?.getAudioTracks()[0]) primeAudio();
+  syncSound();
+});
+for (const id of ["#chk-talk", "#chk-react"]) {
+  $(id).addEventListener("change", () => {
+    saveSettings();
+    if ($("#chk-talk").checked && live.want) primeAudio();
+    sendState();
+    updateUI();
+  });
+}
+$("#talk-vol").addEventListener("input", () => {
+  if (talkback.out) talkback.out.gain.value = Number($("#talk-vol").value) / 100;
+  saveSettings();
+});
+$("#cam-name").addEventListener("input", () => ($("#st-name .label").textContent = cameraName()));
+$("#cam-name").addEventListener("change", () => {
+  saveSettings();
+  sendMeta();
+});
+sel.tl.addEventListener("change", () => setTimelapse(Number(sel.tl.value)));
+$("#chk-mirror").addEventListener("change", (e) => {
+  for (const el of mirrored) el.classList.toggle("mirror", e.target.checked);
+  saveSettings();
+});
+$("#chk-night").addEventListener("change", (e) => setNight(e.target.checked));
+for (const id of ["#night-bright", "#night-noise", "#night-look"]) {
+  $(id).addEventListener("input", () => {
+    night?.set(nightOptions());
+    saveSettings();
+  });
+}
+if (settings.night) setNight(true);
+renderFxPanel();
+if (Object.entries(FX_DEFAULTS).some(([k, v]) => fxOpts[k] !== v)) setFx({});
+$("#chk-awake").addEventListener("change", () => {
+  saveSettings();
+  syncWakeLock();
+});
+$("#st-talk").addEventListener("click", () => primeAudio());
+$("#recent-strip").addEventListener("click", async (e) => {
+  const del = e.target.closest(".tile-del");
+  if (!del) return;
+  const tile = del.closest(".tile");
+  if (!confirm("Delete this from the library? This can't be undone.")) return;
+  try {
+    await api(`/api/media/${tile.dataset.id}`, { method: "DELETE" });
+    tile.remove();
+    toast("Deleted", "ok", 1500);
+    refreshRecent();
+  } catch (err) {
+    toast(`Couldn't delete: ${err.message}`, "error");
+  }
+});
+
+// ---------- View lifecycle ----------
+export async function enter({ role = "guest", name = null } = {}) {
+  // Studio is for approved accounts (and the owner); everyone else gets a sign-up card.
+  const allowed = role === "owner" || role === "member";
+  $("#studio-gate").hidden = allowed;
+  $("#studio").hidden = !allowed;
+  if (!allowed) {
+    $("#gate-title").textContent = role === "pending" ? "Waiting for approval" : "Get your own box";
+    $("#gate-text").textContent = role === "pending"
+      ? `Thanks${name ? `, ${name}` : ""}! The owner needs to approve your account before you can go live here. This page opens by itself once they do. You can watch Live meanwhile.`
+      : "Studio is where people go live with their own camera, effects and all. Create an account and the owner will let you in.";
+    return;
+  }
+  updateUI();
+  refreshRecent();
+  others.start();
+  if (stream || starting) return;
+  let granted = false;
+  try {
+    granted = (await navigator.permissions.query({ name: "camera" })).state === "granted";
+  } catch {}
+  if (granted) startCamera().catch(() => {});
+  else {
+    $("#camera-title").textContent = "Camera is off";
+    $("#camera-start").hidden = false;
+  }
+}
+
+export function leave() {
+  // Keep the camera, live stream, recording and timelapse running in the background;
+  // only stop watching the others.
+  others.stop();
+  showPane(null);
+}
+
+/** True while this tab is the live camera. */
+export function isLive() {
+  return live.want;
+}
+
+export function isBusy() {
+  return live.want || !!rec || tlSeconds > 0;
+}
+
+export function shutdown() {
+  if (rec) stopRecording();
+  stopLive();
+  sel.tl.value = "0";
+  setTimelapse(0);
+  stopCamera();
+}
