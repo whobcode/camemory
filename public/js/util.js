@@ -93,3 +93,18 @@ export function fixVideoDuration(video) {
     video.currentTime = 1e101;
   }, { once: true });
 }
+
+// Problems a signed-in member's browser runs into (camera, effects, crashes of a feature)
+// go to the server's logs, so a device we can't test on (an iPad) can still be diagnosed.
+const reported = new Set();
+let reports = 0;
+export function report(where, err, extra = {}) {
+  if (!document.body.classList.contains("is-member") || reports >= 30) return;
+  const message = err instanceof Error ? `${err.name}: ${err.message}` : String(err ?? "");
+  const key = `${where}|${message}`;
+  if (reported.has(key)) return;
+  reported.add(key);
+  reports++;
+  const body = JSON.stringify({ where, message, stack: err?.stack?.split("\n").slice(0, 6).join("\n"), ...extra });
+  fetch("/api/client-log", { method: "POST", body, keepalive: true, headers: { "x-camemory": "1", "content-type": "application/json" }, credentials: "same-origin" }).catch(() => {});
+}

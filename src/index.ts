@@ -280,6 +280,15 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
 	// Everything below is the Library and saving to it: approved accounts and the owner.
 	requireMember();
 
+	// Problems Studio ran into on someone's device (camera, effects), logged so they can be
+	// looked up in the Worker's logs.
+	if (path === "/api/client-log" && method === "POST") {
+		await limited("clog");
+		const text = (await request.text()).slice(0, 4000);
+		console.log(JSON.stringify({ clientLog: text, who: role === "owner" ? "owner" : account?.name ?? role, ua: request.headers.get("user-agent") }));
+		return new Response(null, { status: 204 });
+	}
+
 	// ---- Library -----------------------------------------------------------
 	if (path === "/api/media" && method === "GET") {
 		const p = url.searchParams;

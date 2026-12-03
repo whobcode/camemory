@@ -1,4 +1,4 @@
-import { $, api, toast, wsUrl, fmtBytes, fmtDuration } from "./util.js";
+import { $, api, toast, wsUrl, fmtBytes, fmtDuration, report } from "./util.js";
 import { NightVision } from "./night.js";
 import { PartUploader } from "./upload.js";
 import { LiveFX, FX_DEFAULTS } from "./live-fx.js";
@@ -26,11 +26,22 @@ const sel = {
   tl: $("#sel-tl"),
 };
 
-// A detached <video> feeds captures and the live stream, so they keep working
-// while another page of the app is showing.
+// A second <video> feeds captures, effects and the live stream, so they keep working while
+// another page of the app is showing. It sits on the page (too small and faint to see):
+// Safari on iPad and iPhone stops giving pictures to a video that isn't on the page.
 const source = document.createElement("video");
 source.muted = true;
 source.playsInline = true;
+source.setAttribute("playsinline", "");
+source.setAttribute("aria-hidden", "true");
+source.className = "cam-source";
+document.body.append(source);
+/** play() that can't hang: Safari sometimes never settles it for a camera video. */
+const playSoon = (v) => Promise.race([v.play().catch(() => {}), new Promise((r) => setTimeout(r, 2500))]);
+/** Frees a canvas's memory now. Safari keeps it until garbage collection otherwise, and an
+ *  iPad that runs out of canvas memory freezes the picture and then reloads the page. */
+const release = (c) => { c.width = c.height = 0; };
+const isApple = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
 let stream = null;
 let starting = null;
@@ -383,12 +394,16 @@ $("#fx-portrait").addEventListener("change", (e) => setFx({ portrait: e.target.v
 $("#fx-filter").addEventListener("change", (e) => setFx({ filter: e.target.value }));
 $("#fx-off").addEventListener("click", () => setFx({ ...FX_DEFAULTS }));
 
-const makeThumb = (from) => {
+const makeThumb = async (from) => {
   const c = document.createElement("canvas");
   c.width = Math.min(480, from.width);
   c.height = Math.round((c.width * from.height) / from.width);
   c.getContext("2d").drawImage(from, 0, 0, c.width, c.height);
-  return toBlob(c, "image/jpeg", 0.72);
+  try {
+    return await toBlob(c, "image/jpeg", 0.72);
+  } finally {
+    release(c);
+  }
 };
 
 function flash() {
@@ -480,6 +495,92 @@ async function listDevices() {
   fill(sel.mic, mics, [["none", "No audio"]], stream && !micNow ? "none" : micNow ?? settings.micId);
 }
 
+// ---------- Keeping the camera going ----------
+// iPadOS pauses the camera while Safari is in the background, in Split View or Slide Over,
+// while Control Center is open, or when another app or tab takes it. The picture freezes
+// until it comes back. This notices that, says so, nudges the video when the camera returns,
+// and reopens the camera if the picture stays frozen.
+const health = { last: -1, since: 0, kicked: false, reopens: 0, lastReopen: -Infinity, paused: false, pausedToast: false };
+
+function kickVideos() {
+  playSoon(source);
+  playSoon(preview);
+}
+
+function cameraPaused(on) {
+  if (health.paused === on) return;
+  health.paused = on;
+  if (on && !health.pausedToast && document.visibilityState === "visible") {
+    health.pausedToast = true;
+    toast("The camera is paused by the system (another app or tab, Split View or Control Center). It comes back by itself.", "error", 8000);
+    notifyViewers("The camera is paused", "error");
+  }
+}
+
+async function reopenCamera(why) {
+  health.reopens++;
+  health.lastReopen = performance.now();
+  report("camera-reopen", why, { reopens: health.reopens, res: sel.res.value, fx: !!fx?.active, night: nightWanted, live: live.want });
+  try {
+    await startCamera();
+    toast("The camera froze, so it was restarted", "ok", 4000);
+  } catch {
+    /* startCamera shows what went wrong */
+  }
+}
+
+function checkCamera() {
+  if (!stream || starting) return;
+  noteAlive();
+  const now = performance.now();
+  const vt = stream.getVideoTracks()[0];
+  if (source.currentTime !== health.last) {
+    health.last = source.currentTime;
+    health.since = now;
+    health.kicked = false;
+    if (vt && !vt.muted) cameraPaused(false);
+    if (now - health.lastReopen > 60000) health.reopens = 0;
+    return;
+  }
+  // In the background the camera is paused on purpose; start counting again on return.
+  if (document.visibilityState !== "visible" || vt?.muted) {
+    health.since = now;
+    return;
+  }
+  const frozen = now - health.since;
+  if (frozen > 1500 && !health.kicked) {
+    health.kicked = true;
+    kickVideos();
+  } else if (frozen > 7000 && !rec && health.reopens < 3 && now - health.lastReopen > 15000) {
+    reopenCamera(vt?.readyState === "ended" ? "ended" : "frozen");
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !stream) return;
+  health.since = performance.now();
+  kickVideos();
+});
+
+// When Safari on an iPad runs out of memory it kills the page and loads it again. While the
+// camera is on, a note in sessionStorage (it survives that reload) says what was running;
+// a clean exit removes it. Finding it on load means the page crashed: log it, and step a
+// high resolution down to 720p so it doesn't happen again.
+const ALIVE = "camemory.alive";
+function noteAlive() {
+  try {
+    sessionStorage.setItem(ALIVE, JSON.stringify({ at: Date.now(), res: sel.res.value, fx: fx?.active ? { ...fxOpts } : null, night: nightWanted, live: live.want, rec: !!rec, }));
+  } catch {}
+}
+addEventListener("pagehide", () => {
+  try { sessionStorage.removeItem(ALIVE); } catch {}
+});
+let crashed = null;
+try {
+  crashed = JSON.parse(sessionStorage.getItem(ALIVE) ?? "null");
+  sessionStorage.removeItem(ALIVE);
+} catch {}
+
 async function startCamera() {
   if (starting) return starting;
   starting = (async () => {
@@ -495,37 +596,79 @@ async function startCamera() {
     const audio = micId === "none" ? false : { echoCancellation: true, noiseSuppression: true, ...(micId ? { deviceId: { ideal: micId } } : {}) };
     $("#camera-title").textContent = "Starting camera…";
     $("#camera-start").hidden = true;
-    let next;
-    try {
-      next = await navigator.mediaDevices.getUserMedia({ video, audio });
-    } catch (err) {
-      if (audio && err.name !== "NotAllowedError") {
-        next = await navigator.mediaDevices.getUserMedia({ video, audio: false }).catch(() => null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      $("#camera-title").textContent = "Couldn't open the camera";
+      $("#camera-msg").textContent = "This browser can't use the camera here. On an iPad or iPhone, open the site in Safari.";
+      $("#camera-start").hidden = false;
+      throw new Error("getUserMedia unavailable");
+    }
+    // iPad Safari only lets one page use the camera at a time: let go of ours before asking
+    // again (switching camera or resolution), or the new request can fail or freeze.
+    if (isApple && stream && !rec) {
+      stream.getTracks().forEach((t) => t.stop());
+      stream = null;
+    }
+    // If the exact settings fail (some iPads refuse a size or frame rate, or a saved camera is
+    // gone), fall back to simpler requests before giving up.
+    const tries = [{ video, audio }, { video: { deviceId: video.deviceId ?? undefined }, audio }, { video: true, audio }];
+    if (audio) tries.push({ video: true, audio: false });
+    let next = null;
+    let error = null;
+    for (const c of tries) {
+      try {
+        next = await navigator.mediaDevices.getUserMedia(c);
+        break;
+      } catch (err) {
+        error ??= err;
+        if (err.name === "NotAllowedError" || err.name === "SecurityError") break;
       }
-      if (!next) {
-        $("#camera-title").textContent = "Couldn't open the camera";
-        $("#camera-msg").textContent = err.name === "NotAllowedError"
-          ? "Camera access was blocked. Allow it in the browser's site settings, then try again."
-          : `${err.message || err.name}`;
-        $("#camera-start").hidden = false;
-        $("#camera-start").textContent = "Try again";
-        throw err;
+    }
+    if (!next) {
+      const e = error ?? new Error("No camera");
+      report("camera-start", e, { res, tries: tries.length });
+      $("#camera-title").textContent = "Couldn't open the camera";
+      $("#camera-msg").textContent = e.name === "NotAllowedError"
+        ? "Camera access was blocked. Allow it in the browser's site settings (on an iPad: Settings › Apps › Safari › Camera, or the aA menu › Website Settings), then try again."
+        : e.name === "NotReadableError" || e.name === "AbortError"
+          ? "The camera is busy. Close other apps or tabs that use it (FaceTime, another Studio tab), then try again."
+          : e.name === "NotFoundError"
+            ? "No camera was found."
+            : `${e.message || e.name}`;
+      $("#camera-start").hidden = false;
+      $("#camera-start").textContent = "Try again";
+      if (!stream) {
+        preview.srcObject = source.srcObject = null;
+        $("#camera-off").hidden = false;
+        syncPipeline();
+        updateUI();
       }
+      throw e;
     }
     stream?.getTracks().forEach((t) => t.stop());
     stream = next;
     preview.srcObject = stream;
     source.srcObject = stream;
-    await Promise.all([preview.play().catch(() => {}), source.play().catch(() => {})]);
+    await Promise.all([playSoon(preview), playSoon(source)]);
     const vt = stream.getVideoTracks()[0];
     vt.addEventListener("ended", () => {
       if (stream?.getVideoTracks()[0] !== vt) return;
+      // iPadOS ends the camera when it takes it away for good; try to get it back once.
+      if (document.visibilityState === "visible" && !rec && health.reopens < 3) return reopenCamera("ended");
       toast("The camera was disconnected", "error");
       if (rec) stopRecording();
       stream = null;
       syncPipeline();
       updateUI();
     });
+    vt.addEventListener("mute", () => stream?.getVideoTracks()[0] === vt && cameraPaused(true));
+    vt.addEventListener("unmute", () => {
+      if (stream?.getVideoTracks()[0] !== vt) return;
+      cameraPaused(false);
+      kickVideos();
+    });
+    health.last = -1;
+    health.since = performance.now();
+    timers.set("health", 1000, checkCamera);
     $("#camera-off").hidden = true;
     night?.reset();
     await listDevices();
@@ -544,6 +687,9 @@ async function startCamera() {
 }
 
 function stopCamera() {
+  timers.clear("health");
+  try { sessionStorage.removeItem(ALIVE); } catch {}
+  cameraPaused(false);
   stream?.getTracks().forEach((t) => t.stop());
   stream = null;
   preview.srcObject = null;
@@ -560,12 +706,14 @@ async function capture(src = "manual") {
   if (!videoReady()) throw new Error("Camera isn't ready");
   flash();
   const full = drawTo(document.createElement("canvas"), Infinity);
-  const [blob, thumb] = await Promise.all([toBlob(full, "image/jpeg", 0.92), makeThumb(full)]);
+  const [width, height] = [full.width, full.height];
+  const [blob, thumb] = await Promise.all([toBlob(full, "image/jpeg", 0.92), makeThumb(full)]).finally(() => release(full));
+  if (!blob || !thumb) throw new Error("Couldn't make the photo (the device may be low on memory)");
   const fd = new FormData();
   fd.append("file", blob, "photo.jpg");
   fd.append("thumb", thumb, "thumb.jpg");
-  fd.append("width", full.width);
-  fd.append("height", full.height);
+  fd.append("width", width);
+  fd.append("height", height);
   fd.append("source", src);
   const item = await api("/api/captures", { method: "POST", body: fd });
   addRecent(item);
@@ -601,6 +749,7 @@ async function startRecording(src = "manual") {
     fd.append("height", still.height);
     fd.append("source", src);
     fd.append("thumb", await makeThumb(still), "thumb.jpg");
+    release(still);
     const { id, partSize } = await api("/api/recordings", { method: "POST", body: fd });
     const canvasTrack = f.canvas.captureStream(30).getVideoTracks()[0];
     const recorder = new MediaRecorder(new MediaStream([canvasTrack, ...stream.getAudioTracks()]), {
@@ -1175,6 +1324,20 @@ $("#recent-strip").addEventListener("click", async (e) => {
 });
 
 // ---------- View lifecycle ----------
+function afterCrash() {
+  if (!crashed) return;
+  const c = crashed;
+  crashed = null;
+  report("page-crash", "Studio was reloaded by the browser", c);
+  if (Number(c.res) > 720) {
+    sel.res.value = "720";
+    saveSettings();
+    toast("Studio stopped unexpectedly (the device ran low on memory), so the camera is now 720p.", "error", 9000);
+  } else {
+    toast("Studio stopped unexpectedly and was reloaded.", "error", 6000);
+  }
+}
+
 export async function enter({ role = "guest", name = null } = {}) {
   // Studio is for approved accounts (and the owner); everyone else gets a sign-up card.
   const allowed = role === "owner" || role === "member";
@@ -1187,6 +1350,7 @@ export async function enter({ role = "guest", name = null } = {}) {
       : "Studio is where people go live with their own camera, effects and all. Create an account and the owner will let you in.";
     return;
   }
+  afterCrash();
   updateUI();
   refreshRecent();
   others.start();
@@ -1225,3 +1389,4 @@ export function shutdown() {
   setTimelapse(0);
   stopCamera();
 }
+

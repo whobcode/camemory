@@ -1,4 +1,4 @@
-import { $, $$, api, toast } from "./util.js";
+import { $, $$, api, toast, report } from "./util.js";
 import * as live from "./live.js";
 import * as studio from "./studio.js";
 import * as library from "./library.js";
@@ -191,6 +191,9 @@ document.addEventListener("click", (e) => {
 });
 window.addEventListener("popstate", () => navigate(location.pathname + location.search, false));
 window.addEventListener("unauthorized", recheck);
+// Anything that breaks for a signed-in member is logged on the server (see util.report).
+window.addEventListener("error", (e) => report("error", e.error ?? e.message, { at: `${e.filename?.split("/").pop()}:${e.lineno}` }));
+window.addEventListener("unhandledrejection", (e) => report("rejection", e.reason));
 window.addEventListener("beforeunload", (e) => {
   if (studio.isBusy() || editor.isBusy()) e.preventDefault();
 });
