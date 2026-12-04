@@ -1,0 +1,9 @@
+// Deploy from this folder: npx wrangler deploy
+{
+	"$schema": "../node_modules/wrangler/config-schema.json",
+	"name": "mevid",
+	"main": "index.js",
+	"compatibility_date": "2026-11-01",
+	"workers_dev": false,
+	"routes": [{ "pattern": "mevid.hwmnbn.me/*", "zone_name": "hwmnbn.me" }]
+}
