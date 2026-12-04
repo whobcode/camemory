@@ -1,6 +1,8 @@
 import { createSession, fakeVerify, hashPassword, isConfigured, isOwnerPassword, readSession, sessionCookie, sessionEpoch, verifyPassword, type Role } from "./auth";
 import { Library, publicItem, type Account, type MediaRecord, type VideoPlan } from "./library";
 import { LiveRoom } from "./live";
+import { HttpError, ID_RE, fail, json, newId } from "./http";
+import { dropPostsForMedia, handleSocial } from "./social";
 
 export { Library, LiveRoom };
 
@@ -8,31 +10,11 @@ export { Library, LiveRoom };
 const PART_SIZE = 8 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 
-class HttpError extends Error {
-	constructor(public status: number, message: string) {
-		super(message);
-	}
-}
-
-const json = (data: unknown, init: ResponseInit = {}) => {
-	const headers = new Headers(init.headers);
-	headers.set("cache-control", "no-store");
-	return Response.json(data, { ...init, headers });
-};
-const fail = (status: number, message: string) => json({ error: message }, { status });
-
-function newId(): string {
-	// Fixed-width base36 time prefix, so ids sort chronologically.
-	const rand = crypto.getRandomValues(new Uint8Array(5));
-	return Date.now().toString(36).padStart(9, "0") + "-" + [...rand].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-const ID_RE = /^[0-9a-z]{9}-[0-9a-f]{10}$/;
 const intOrNull = (v: unknown) => {
 	const n = Number(v);
 	return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
 };
-const cleanSource = (v: unknown) => (v === "timelapse" || v === "remote" || v === "edit" ? v : "manual");
+const cleanSource = (v: unknown) => (v === "timelapse" || v === "remote" || v === "edit" || v === "upload" ? v : "manual");
 
 function fileName(item: MediaRecord): string {
 	const stamp = new Date(item.createdAt).toISOString().slice(0, 19).replace("T", "_").replace(/:/g, "-");
@@ -140,6 +122,26 @@ async function serveIndexed(request: Request, env: Env, item: MediaRecord, plan:
 		}
 	})();
 	return new Response(readable, { status: m ? 206 : 200, headers });
+}
+
+/** A Library item's file (?v=2: with the playback index, ?download) or its thumbnail. */
+async function serveMedia(request: Request, env: Env, url: URL, lib: DurableObjectStub<Library>, item: MediaRecord, what: "file" | "thumb"): Promise<Response> {
+	if (item.status !== "ready") return fail(409, "Still uploading");
+	if (what === "thumb") {
+		return item.thumbKey ? serveObject(request, env, item.thumbKey) : fail(404, "No thumbnail");
+	}
+	const download = url.searchParams.has("download");
+	const disposition = `${download ? "attachment" : "inline"}; filename="${fileName(item)}"`;
+	// ?v=2: recordings with a playback index, so they start and seek instantly. (A separate
+	// URL, because browsers may have cached the original bytes under the plain one.)
+	if (url.searchParams.get("v") === "2" && item.kind === "video" && item.mime === "video/mp4") {
+		const plan = await lib.videoPlan(item.id).catch((err) => {
+			console.error("video plan failed", item.id, String(err));
+			return null;
+		});
+		if (plan) return serveIndexed(request, env, item, plan, disposition);
+	}
+	return serveObject(request, env, item.key, disposition);
 }
 
 async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
@@ -277,6 +279,17 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
 		return fail(404, "Not found");
 	}
 
+	// ---- Videos: posts, comments, likes, categories (open to everyone, see social.ts) ----
+	const social = await handleSocial({ request, env, url, ctx, role, account, lib, secure });
+	if (social) return social;
+
+	// A posted item's file and thumbnail are public; the rest of the Library isn't.
+	const pm = path.match(/^\/api\/media\/([0-9a-z]{9}-[0-9a-f]{10})\/(file|thumb)$/);
+	if (pm && (method === "GET" || method === "HEAD") && role !== "owner" && role !== "member") {
+		const item = await lib.get(pm[1]);
+		if (item?.posted) return serveMedia(request, env, url, lib, item, pm[2] as "file" | "thumb");
+	}
+
 	// Everything below is the Library and saving to it: approved accounts and the owner.
 	requireMember();
 
@@ -307,17 +320,21 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
 		requireOwner();
 		const body = (await request.json().catch(() => null)) as { ids?: unknown; all?: unknown; kind?: unknown; source?: unknown } | null;
 		if (!body) return fail(400, "Expected JSON");
+		let gone: string[];
 		if (body.all === true) {
-			const deleted = await lib.removeMany({
+			gone = await lib.removeMany({
 				all: true,
 				kind: typeof body.kind === "string" ? body.kind : undefined,
 				source: typeof body.source === "string" ? body.source : undefined,
 			});
-			return json({ deleted });
+		} else {
+			if (!Array.isArray(body.ids) || body.ids.length === 0 || body.ids.length > 1000) return fail(400, "Expected 1 to 1000 ids");
+			const ids = body.ids.filter((id): id is string => typeof id === "string" && ID_RE.test(id));
+			gone = await lib.removeMany({ ids });
 		}
-		if (!Array.isArray(body.ids) || body.ids.length === 0 || body.ids.length > 1000) return fail(400, "Expected 1 to 1000 ids");
-		const ids = body.ids.filter((id): id is string => typeof id === "string" && ID_RE.test(id));
-		return json({ deleted: await lib.removeMany({ ids }) });
+		// Their posts go too (the files are gone).
+		await dropPostsForMedia(env, gone);
+		return json({ deleted: gone.length });
 	}
 
 	let m = path.match(/^\/api\/media\/([^/]+)(?:\/(file|thumb))?$/);
@@ -329,26 +346,12 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
 		if (method === "DELETE" && !what) {
 			requireOwner();
 			await lib.remove(id);
+			await dropPostsForMedia(env, [id]);
 			return json({ ok: true });
 		}
 		if (method !== "GET" && method !== "HEAD") return fail(405, "Method not allowed");
 		if (!what) return json(publicItem(item));
-		if (item.status !== "ready") return fail(409, "Still uploading");
-		if (what === "thumb") {
-			return item.thumbKey ? serveObject(request, env, item.thumbKey) : fail(404, "No thumbnail");
-		}
-		const download = url.searchParams.has("download");
-		const disposition = `${download ? "attachment" : "inline"}; filename="${fileName(item)}"`;
-		// ?v=2: recordings with a playback index, so they start and seek instantly. (A separate
-		// URL, because browsers may have cached the original bytes under the plain one.)
-		if (url.searchParams.get("v") === "2" && item.kind === "video" && item.mime === "video/mp4") {
-			const plan = await lib.videoPlan(id).catch((err) => {
-				console.error("video plan failed", id, String(err));
-				return null;
-			});
-			if (plan) return serveIndexed(request, env, item, plan, disposition);
-		}
-		return serveObject(request, env, item.key, disposition);
+		return serveMedia(request, env, url, lib, item, what as "file" | "thumb");
 	}
 
 	// ---- Photos ------------------------------------------------------------
@@ -379,9 +382,11 @@ async function handleApi(request: Request, env: Env, url: URL, ctx: ExecutionCon
 	if (path === "/api/recordings" && method === "POST") {
 		const form = await request.formData();
 		const mime = String(form.get("mime") ?? "").split(";")[0].trim();
-		if (mime !== "video/mp4" && mime !== "video/webm") return fail(400, "Unsupported video type");
+		// QuickTime (.mov) only comes from uploading a file from disk.
+		const ext = ({ "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov" } as Record<string, string>)[mime];
+		if (!ext) return fail(400, "Unsupported video type (MP4, WebM or MOV)");
 		const id = newId();
-		const key = `media/${id}.${mime === "video/mp4" ? "mp4" : "webm"}`;
+		const key = `media/${id}.${ext}`;
 		const thumb = form.get("thumb");
 		const thumbKey = thumb instanceof File && thumb.size > 0 && thumb.size < 2_000_000 ? `thumbs/${id}.jpg` : null;
 		const upload = await env.MEDIA.createMultipartUpload(key, { httpMetadata: { contentType: mime } });

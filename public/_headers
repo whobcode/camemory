@@ -2,5 +2,5 @@
   X-Content-Type-Options: nosniff
   Referrer-Policy: same-origin
   X-Frame-Options: DENY
-  Permissions-Policy: camera=(self), microphone=(self), screen-wake-lock=(self), fullscreen=(self), geolocation=()
-  Content-Security-Policy: default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'
+  Permissions-Policy: camera=(self), microphone=(self), screen-wake-lock=(self), fullscreen=(self "https://www.youtube-nocookie.com" "https://www.youtube.com" "https://player.vimeo.com" "https://www.dailymotion.com" "https://geo.dailymotion.com" "https://player.twitch.tv" "https://clips.twitch.tv" "https://streamable.com" "https://rumble.com" "https://odysee.com" "https://archive.org"), geolocation=()
+  Content-Security-Policy: default-src 'self'; img-src 'self' blob: data: https:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-src https://www.youtube-nocookie.com https://www.youtube.com https://player.vimeo.com https://www.dailymotion.com https://geo.dailymotion.com https://player.twitch.tv https://clips.twitch.tv https://streamable.com https://rumble.com https://odysee.com https://archive.org; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'

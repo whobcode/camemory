@@ -4,20 +4,22 @@ Your Mac's webcam, viewable from anywhere at **https://camemory.hwmnbn.me**.
 
 - **Studio** (`/studio`, on any device with a camera, for approved members and the owner): your own box, plus a strip of everyone else who's live (tap 🔇 on one to hear them, or tap the picture to watch it on Live). Take photos, record, go live, timelapse, live effects (lenses, avatars, auto-framing, portrait blur, filters, reactions). Settings are tucked behind a row of buttons under your box (Effects, Camera, Sound & talk, Night, Stream, Timelapse), each showing what's on; a button opens its panel beside your box (under it on a phone). Status (live, viewers, sound) sits in a line under your box, never on it; tap your box's name there to rename it. Everyone who goes live gets their own box (up to 8).
 - **Live** (`/`, from any device, no account needed): watch every live camera in a grid or one at a time, listen, **talk back** (your voice plays on that camera's speakers), send reactions, and as owner, trigger a photo or start/stop a recording remotely. The buttons sit under the picture; in fullscreen the picture fills the screen and the buttons float over it, tuck away after a few seconds, and come back with a tap (or a mouse move).
-- **Library** (`/library`, members and the owner): every photo and recording, with playback, download and delete. **Select** picks items, whole days (tap a day heading) or everything in the current filter, and deletes them in one go.
+- **Videos** (`/videos`, from any device, no account needed): everything people have posted, by category (`/c/<slug>`), by person (`/u/<name>`) or by search (titles, names, `#tags`). Each post (`/v/<id>`) has likes, threaded comments and more to watch. Category pages also show recent videos from around the web.
+- **Library** (`/library`, members and the owner): every photo and recording, with playback, download and delete. **Upload** adds photos and videos from the device; **Post** (in the viewer) puts an item on Videos. **Select** picks items, whole days (tap a day heading) or everything in the current filter, and deletes them in one go.
 - **Editor** (`/edit/<id>`, owner only): open any photo or video from Studio's *Recent* strip or the Library's **Edit** button. Edits save as a new copy; the original is never changed.
 
 ## Who can do what
 
 | Who | How | Can do |
 | --- | --- | --- |
-| Visitors | nothing to sign in to | watch every live box, listen, talk back, send reactions |
-| Members | sign up, then you approve them on **People** | all of that, plus their own box in **Studio** (effects, night mode, sound), saving photos and recordings, edited copies, and the **Library** (browse and download). Can't delete. |
-| Owner | `OWNER_PASSWORD` (sign in with the name left empty) | everything, including deleting, remote control of any camera, and approving or removing people |
+| Visitors | nothing to sign in to | watch every live box, listen, talk back, send reactions; watch everything on **Videos** |
+| Waiting for approval | sign up | all of that, plus comment and like on Videos |
+| Members | sign up, then you approve them on **People** | all of that, plus their own box in **Studio** (effects, night mode, sound), saving photos and recordings, edited copies, the **Library** (browse, upload, download), and posting to Videos (any Library item, or a video from another site). They can edit or take down their own posts and comments. Can't delete Library items. |
+| Owner | `OWNER_PASSWORD` (sign in with the name left empty) | everything, including deleting, taking down anyone's post or comment, remote control of any camera, and approving or removing people |
 
 Sign-ups wait on **People** (a red count shows how many) until you approve them; their Studio opens
 by itself within half a minute. Removing someone signs them out and takes their box off the air;
-what they saved stays in the library. Account passwords are stored as PBKDF2-SHA256 hashes. The old
+what they saved stays in the library, and their posts and comments stay on Videos. Account passwords are stored as PBKDF2-SHA256 hashes. The old
 shared `VIEWER_PASSWORD` no longer signs anyone in. Each Studio has *Let people talk to me* and
 *Let people send reactions* switches, for anyone who'd rather not hear from visitors.
 
@@ -43,6 +45,7 @@ Mac browser (Studio)                     Cloudflare (Worker "camemory")         
                ├─ photos (POST /api/captures) ───────────► R2 bucket camemory-media ◄── /api/media/:id/file (range requests)
                └─ recordings (MediaRecorder, 8 MiB parts  ─► R2 multipart upload
                   uploaded *while* recording)               Library Durable Object (SQLite index of everything)
+                                                            D1 camemory-social (posts, comments, likes) ◄── /videos, /v/:id
 ```
 
 - **Live** sends 8 to 15 still frames per second (quality is set in Studio). Each viewer acknowledges a frame before it gets the next one, so a slow phone connection drops frames instead of falling behind.
@@ -55,6 +58,36 @@ Mac browser (Studio)                     Cloudflare (Worker "camemory")         
 - **Playback index** ([`src/mp4.ts`](src/mp4.ts)): browsers record "fragmented" MP4 with no index, so a player has to read the whole file before it can start or jump ahead (minutes for a long recording). The first time a recording is played (or right after it's saved), the server reads it once and stores a header with the total length plus a per-track segment index (`sidx`); `/api/media/:id/file?v=2` then serves the original bytes with those inserted, so even hour-long recordings start and seek in under a second. It also corrects the stored length to what's actually in the file.
 - **Remote control**: the owner's Live page can tell the Studio tab to take a photo, start/stop a recording, or turn night mode on/off. This only works while Studio is live.
 - **Night mode** ([`night.js`](public/js/night.js), WebGL 2): averages frames over time to cut grain (following movement quickly so it doesn't smear), brightens up to 24x with automatic exposure, smooths leftover grain in flat areas without blurring edges, and can render black and white or night-vision green. Everything Studio produces uses the processed picture: preview, live stream, photos, timelapse and recordings. It helps in a dim room but can't see in total darkness; for that, plug in a USB webcam with infrared LEDs and pick it in Studio.
+
+### Videos
+
+The public side, merged in from mevid (mevid.hwmnbn.me). Posts, categories, tags, comments and likes
+live in the D1 database `camemory-social` ([`migrations/`](migrations)); accounts and media stay in
+the Library Durable Object, so a post keeps a copy of its author's name.
+
+- **Posting a Library item** makes its file and thumbnail public (`/api/media/<id>/file` answers anyone
+  while it's posted); taking the post down makes them private again. Recordings play through the same
+  playback index as the Library, so long ones start and seek at once. Deleting the item from the
+  Library takes its post down too. A media post's id is the item's id (`/v/<item id>`).
+- **Other sites' videos**, by link (YouTube, Vimeo, Dailymotion, Twitch, Streamable, Rumble, Internet
+  Archive; title and thumbnail come from the site's oEmbed) or by pasting embed code. Only a player URL
+  on an allowed host is kept and the page builds the iframe itself ([`src/embeds.ts`](src/embeds.ts)).
+  The allowed hosts are repeated in `frame-src` and `fullscreen` in [`public/_headers`](public/_headers):
+  change both together.
+- **Legal+** (18+): its posts are left out of every list, search and channel, and its posts and
+  category page ask "Are you 18 or older?" first. Saying yes sets a signed `cm_age` cookie for a year
+  (no account needed). Changing the owner password resets it.
+- **Who sees it**: *Everyone*, or *Only people with the link* (unlisted: not in lists or search; it shows
+  on its author's own channel, for them and the owner).
+- **From around the web** ([`src/feeds.ts`](src/feeds.ts)): category pages show recent videos from
+  Dailymotion, PeerTube and Odysee (no keys needed), plus YouTube and Twitch clips once their keys are
+  set (`npx wrangler secret put YOUTUBE_API_KEY`, `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`). Add RSS
+  feeds or simple scrapers in `RSS_FEEDS` / `SCRAPER_SITES`. Results are cached for 4 hours and never
+  stored as posts. Players we can't frame (most PeerTube instances) open on their own site. Legal+ has
+  no feed.
+- **Uploads** from the Library accept JPEG, PNG, WebP, MP4, WebM and MOV, sent in 8 MiB parts like
+  recordings. A MOV (or an HEVC MP4) plays only in browsers that can decode it.
+- Comments are limited to 20 a minute per account (`COMMENT_LIMIT`).
 
 ### Editor
 
@@ -91,10 +124,21 @@ npm install
 npm run dev
 ```
 
-That serves http://localhost:8787 with local R2 and Durable Objects, using the passwords in `.dev.vars`.
+That serves http://localhost:8787 with local R2, D1 and Durable Objects, using the passwords in `.dev.vars`.
+Create the local Videos tables once (and after adding a migration):
+
+```bash
+npx wrangler d1 migrations apply camemory-social --local
+```
 
 ```bash
 npm run check
+```
+
+Before the first deploy with Videos, and after adding a migration:
+
+```bash
+npx wrangler d1 migrations apply camemory-social --remote
 ```
 
 ```bash
@@ -107,13 +151,19 @@ After changing `wrangler.jsonc`, run `npm run types` to regenerate `worker-confi
 
 ```
 src/index.ts      Worker: auth, API routes, R2 range streaming
+src/social.ts     Videos: posts, categories, tags, comments, likes, the 18+ check (D1 camemory-social)
+src/embeds.ts     other sites' players: link → player, embed code → player, the allowed hosts
+src/feeds.ts      "From around the web" on category pages
+src/http.ts       small shared helpers (JSON responses, ids)
 src/auth.ts       password check + HMAC-signed session cookie
 src/live.ts       LiveRoom Durable Object: several cameras, frame + sound + talk-back relay, viewer counts, remote commands, reactions
 src/library.ts    Library Durable Object: SQLite media index, multipart finalize + auto-recovery, playback plans
 src/mp4.ts        reads a fragmented MP4 once and builds its playback index (header with duration + sidx)
 public/           static app (no build step): index.html, styles.css, js/{app,studio,live,library,util}.js,
                   js/{mic-worklet,audio-net,night,upload}.js, effects: js/{live-fx,face,face-gl,lenses}.js,
-                  editor: js/{editor,edit-gl,edit-overlays,segment,music,erase-worker}.js
+                  editor: js/{editor,edit-gl,edit-overlays,segment,music,erase-worker}.js,
+                  videos: js/{videos,watch,post,posts}.js
 public/vendor/    MediaPipe vision bundle, WebAssembly, the selfie segmentation and face landmarker models
 public/_headers   CSP and security headers
+migrations/       D1 schema for Videos
 ```

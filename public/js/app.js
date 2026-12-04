@@ -4,14 +4,23 @@ import * as studio from "./studio.js";
 import * as library from "./library.js";
 import * as editor from "./editor.js";
 import * as people from "./people.js";
+import * as videos from "./videos.js";
+import * as watch from "./watch.js";
 
-// Anyone can watch Live without signing in. Studio and the Library need an approved account
-// (or the owner); People (approving sign-ups) is the owner's.
+// Anyone can watch Live and Videos without signing in. Studio and the Library need an
+// approved account (or the owner); People (approving sign-ups) is the owner's.
 
 const login = { enter: enterLogin };
-const views = { live, studio, library, edit: editor, people, login };
-const routes = { "/": "live", "/live": "live", "/studio": "studio", "/library": "library", "/people": "people", "/signin": "login" };
-const routeFor = (path) => (/^\/edit\/[0-9a-z-]+$/.test(path) ? "edit" : routes[path] ?? "live");
+const views = { live, studio, library, edit: editor, people, login, videos, watch };
+const routes = { "/": "live", "/live": "live", "/studio": "studio", "/library": "library", "/people": "people", "/signin": "login", "/videos": "videos" };
+const routeFor = (path) => {
+  if (/^\/edit\/[0-9a-z-]+$/.test(path)) return "edit";
+  if (/^\/v\/[^/]+$/.test(path)) return "watch";
+  if (/^\/(c|u)\/[^/]+$/.test(path)) return "videos";
+  return routes[path] ?? "live";
+};
+// Views that show something different for each address, so they're entered again.
+const reenter = new Set(["edit", "studio", "login", "videos", "watch"]);
 
 let me = { role: "guest", name: null };
 let current = null;
@@ -37,14 +46,15 @@ function show(name) {
   }
   if (name === "people" && me.role !== "owner") name = "live";
   // The editor and Studio are re-entered (a new item, or after signing in).
-  if (current === name && name !== "edit" && name !== "studio" && name !== "login") return;
+  if (current === name && !reenter.has(name)) return;
   if (current) {
     views[current].leave?.();
     $(`#view-${current}`).hidden = true;
   }
   current = name;
   $(`#view-${name}`).hidden = false;
-  $$(".topbar nav a").forEach((a) => a.classList.toggle("active", a.dataset.route === name));
+  const tab = name === "watch" ? "videos" : name;
+  $$(".topbar nav a").forEach((a) => a.classList.toggle("active", a.dataset.route === tab));
   const titles = { edit: "Edit", login: "Sign in" };
   document.title = `${titles[name] ?? name[0].toUpperCase() + name.slice(1)} · Camemory`;
   views[name].enter?.({ role: me.role, name: me.name, path: location.pathname });
@@ -73,7 +83,9 @@ function enterLogin() {
   $("#signup-error").textContent = "";
   $("#login-why").textContent = afterLogin?.startsWith("/library") || afterLogin?.startsWith("/edit")
     ? "Sign in to see the Library."
-    : "Sign in to use Studio and the Library. Anyone can watch Live without an account.";
+    : /^\/(v|c|u|videos)\b/.test(afterLogin ?? "")
+      ? "Sign in to comment, like and post. Anyone can watch without an account."
+      : "Sign in to use Studio and the Library. Anyone can watch Live and Videos without an account.";
   setTimeout(() => (signup ? $("#signup-name") : $("#login-name")).focus(), 50);
 }
 
@@ -190,12 +202,14 @@ document.addEventListener("click", (e) => {
   navigate(u.pathname + u.search);
 });
 window.addEventListener("popstate", () => navigate(location.pathname + location.search, false));
+// Views ask to go somewhere (after posting, searching) with this event.
+window.addEventListener("navigate", (e) => navigate(e.detail));
 window.addEventListener("unauthorized", recheck);
 // Anything that breaks for a signed-in member is logged on the server (see util.report).
 window.addEventListener("error", (e) => report("error", e.error ?? e.message, { at: `${e.filename?.split("/").pop()}:${e.lineno}` }));
 window.addEventListener("unhandledrejection", (e) => report("rejection", e.reason));
 window.addEventListener("beforeunload", (e) => {
-  if (studio.isBusy() || editor.isBusy()) e.preventDefault();
+  if (studio.isBusy() || editor.isBusy() || library.isBusy()) e.preventDefault();
 });
 
 try {

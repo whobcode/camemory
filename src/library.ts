@@ -15,6 +15,8 @@ export interface MediaItem {
 	hasThumb: boolean;
 	status: "uploading" | "ready";
 	createdAt: number;
+	/** Posted on the public Videos side: anyone can fetch its file and thumbnail. */
+	posted: boolean;
 }
 
 export interface MediaRecord extends MediaItem {
@@ -66,7 +68,7 @@ export interface Account {
 	lastSeen: number | null;
 }
 
-const nameKey = (name: string) => name.trim().toLowerCase().replace(/\s+/g, " ");
+export const nameKey = (name: string) => name.trim().toLowerCase().replace(/\s+/g, " ");
 
 function toAccount(r: Row): Account {
 	return {
@@ -92,6 +94,7 @@ function toRecord(r: Row): MediaRecord {
 		hasThumb: r.thumb_key != null,
 		status: r.status as MediaItem["status"],
 		createdAt: r.created_at as number,
+		posted: r.public === 1,
 		key: r.key as string,
 		thumbKey: (r.thumb_key as string | null) ?? null,
 		uploadId: (r.upload_id as string | null) ?? null,
@@ -158,6 +161,14 @@ export class Library extends DurableObject<Env> {
 				duration_ms INTEGER
 			);
 		`);
+		// Added with the public Videos side: 1 while the item is posted.
+		const cols = this.sql.exec("PRAGMA table_info(media)").toArray();
+		if (!cols.some((c) => c.name === "public")) this.sql.exec("ALTER TABLE media ADD COLUMN public INTEGER NOT NULL DEFAULT 0");
+	}
+
+	/** Marks an item posted (anyone can fetch it) or not. False if there's no such item. */
+	setPosted(id: string, on: boolean): boolean {
+		return this.sql.exec("UPDATE media SET public = ? WHERE id = ?", on ? 1 : 0, id).rowsWritten > 0;
 	}
 
 	private row(id: string): Row | null {
@@ -375,9 +386,9 @@ export class Library extends DurableObject<Env> {
 
 	/**
 	 * Deletes many items at once: either the given ids, or everything matching a filter.
-	 * Returns how many were deleted.
+	 * Returns the ids that were deleted.
 	 */
-	async removeMany(sel: { ids?: string[]; all?: boolean; kind?: string; source?: string }): Promise<number> {
+	async removeMany(sel: { ids?: string[]; all?: boolean; kind?: string; source?: string }): Promise<string[]> {
 		let rows: Record<string, SqlStorageValue>[];
 		if (sel.all) {
 			const { where, args } = this.filter(sel);
@@ -403,7 +414,7 @@ export class Library extends DurableObject<Env> {
 			this.sql.exec("DELETE FROM video_plans WHERE media_id = ?", rec.id);
 			this.sql.exec("DELETE FROM media WHERE id = ?", rec.id);
 		}
-		return recs.length;
+		return recs.map((r) => r.id);
 	}
 
 	private async drop(rec: MediaRecord) {

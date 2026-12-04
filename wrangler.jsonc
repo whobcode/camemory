@@ -12,6 +12,16 @@
     "run_worker_first": ["/api/*"]
   },
   "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "camemory-media" }],
+  // Posts, categories, comments and likes (the public Videos side). Accounts and media stay
+  // in the Library Durable Object.
+  "d1_databases": [
+    {
+      "binding": "SOCIAL",
+      "database_name": "camemory-social",
+      "database_id": "474313b9-f7aa-410d-8289-81a23cfe3f09",
+      "migrations_dir": "migrations"
+    }
+  ],
   "durable_objects": {
     "bindings": [
       { "name": "LIVE", "class_name": "LiveRoom" },
@@ -23,7 +33,8 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LiveRoom", "Library"] }],
   "ratelimits": [
-    { "name": "LOGIN_LIMIT", "namespace_id": "4201", "simple": { "limit": 10, "period": 60 } }
+    { "name": "LOGIN_LIMIT", "namespace_id": "4201", "simple": { "limit": 10, "period": 60 } },
+    { "name": "COMMENT_LIMIT", "namespace_id": "4202", "simple": { "limit": 20, "period": 60 } }
   ],
   "observability": { "enabled": true }
 }

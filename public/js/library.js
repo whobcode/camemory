@@ -1,4 +1,7 @@
 import { $, $$, api, toast, fmtBytes, fmtDuration, fmtTime, fmtDay, fmtDateTime, fixVideoDuration } from "./util.js";
+import { PartUploader } from "./upload.js";
+import { openPostDialog } from "./post.js";
+import { go } from "./posts.js";
 
 const grid = $("#lib-grid");
 const lightbox = $("#lightbox");
@@ -60,6 +63,12 @@ function card(item, index) {
     tag.textContent = "Remote";
   }
   if (tag.textContent) meta.append(tag);
+  if (item.posted) {
+    const p = document.createElement("span");
+    p.className = "tag posted";
+    p.textContent = "Posted";
+    meta.append(p);
+  }
   b.append(meta);
   return b;
 }
@@ -149,6 +158,7 @@ function openItem(index) {
   $("#lb-sub").textContent = bits.join(" · ");
   $("#lb-download").href = `${src}${src.includes("?") ? "&" : "?"}download=1`;
   $("#lb-edit").href = `/edit/${item.id}`;
+  $("#lb-post").textContent = item.posted ? "View post" : "Post";
   $("#lb-prev").disabled = index <= 0;
   $("#lb-next").disabled = index >= items.length - 1 && !next;
   if (!lightbox.open) lightbox.showModal();
@@ -273,6 +283,121 @@ $("#lb-delete").addEventListener("click", async () => {
   }
 });
 
+// Post to Videos, or open the post if it's already up.
+$("#lb-post").addEventListener("click", async () => {
+  const item = items[openIndex];
+  if (!item) return;
+  if (item.posted) {
+    closeLightbox();
+    go(`/v/${item.id}`);
+    return;
+  }
+  $("#lb-media video")?.pause();
+  const post = await openPostDialog({ mediaItem: item });
+  if (!post) return;
+  item.posted = true;
+  closeLightbox();
+  toast("Posted. Anyone can watch it now.", "ok", 3000);
+  go(`/v/${post.id}`);
+});
+
+// ---------- Upload from this device ----------
+const VIDEO_TYPES = ["video/mp4", "video/webm", "video/quicktime"];
+const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
+
+/** A small JPEG of a picture or video frame, for the Library grid. */
+async function thumbOf(source, w, h) {
+  const scale = Math.min(1, 480 / w);
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(w * scale));
+  c.height = Math.max(1, Math.round(h * scale));
+  c.getContext("2d").drawImage(source, 0, 0, c.width, c.height);
+  return new Promise((r) => c.toBlob(r, "image/jpeg", 0.8));
+}
+
+/** Size, length and a frame of a video file, as far as this browser can decode it. */
+function probeVideo(file) {
+  return new Promise((resolve) => {
+    const v = document.createElement("video");
+    const url = URL.createObjectURL(file);
+    const done = async (ok) => {
+      clearTimeout(timer);
+      const info = { width: v.videoWidth || null, height: v.videoHeight || null, durationMs: isFinite(v.duration) ? Math.round(v.duration * 1000) : null, thumb: null };
+      if (ok && v.videoWidth) info.thumb = await thumbOf(v, v.videoWidth, v.videoHeight).catch(() => null);
+      URL.revokeObjectURL(url);
+      resolve(info);
+    };
+    const timer = setTimeout(() => done(false), 8000);
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = "auto";
+    v.onloadedmetadata = () => (v.currentTime = Math.min(1, (v.duration || 2) / 2));
+    v.onseeked = () => done(true);
+    v.onerror = () => done(false);
+    v.src = url;
+  });
+}
+
+async function uploadOne(file, onProgress) {
+  if (IMAGE_TYPES.includes(file.type)) {
+    const bmp = await createImageBitmap(file).catch(() => null);
+    const form = new FormData();
+    form.set("file", file);
+    form.set("source", "upload");
+    if (bmp) {
+      form.set("width", bmp.width);
+      form.set("height", bmp.height);
+      const thumb = await thumbOf(bmp, bmp.width, bmp.height).catch(() => null);
+      if (thumb) form.set("thumb", thumb, "thumb.jpg");
+    }
+    await api("/api/captures", { method: "POST", body: form });
+    onProgress(1);
+    return;
+  }
+  const mime = file.type || (/\.mov$/i.test(file.name) ? "video/quicktime" : "");
+  const info = await probeVideo(file);
+  const form = new FormData();
+  form.set("mime", mime);
+  form.set("source", "upload");
+  if (info.width) form.set("width", info.width);
+  if (info.height) form.set("height", info.height);
+  if (info.thumb) form.set("thumb", info.thumb, "thumb.jpg");
+  const { id, partSize } = await api("/api/recordings", { method: "POST", body: form });
+  const up = new PartUploader(id, partSize, (u) => onProgress(u.uploaded / file.size));
+  up.push(file);
+  await up.finish(info.durationMs);
+}
+
+let uploading = false;
+$("#lib-upload").addEventListener("change", async (e) => {
+  const files = [...e.target.files];
+  e.target.value = "";
+  if (!files.length || uploading) return;
+  const ok = files.filter((f) => IMAGE_TYPES.includes(f.type) || VIDEO_TYPES.includes(f.type) || /\.mov$/i.test(f.name));
+  if (ok.length < files.length) toast(`Skipped ${files.length - ok.length} file${files.length - ok.length === 1 ? "" : "s"}: only JPEG, PNG, WebP, MP4, WebM and MOV.`, "error", 6000);
+  if (!ok.length) return;
+  uploading = true;
+  const status = $("#lib-upload-status");
+  status.hidden = false;
+  let done = 0;
+  let failed = 0;
+  for (const [i, f] of ok.entries()) {
+    const label = ok.length > 1 ? `Uploading ${i + 1} of ${ok.length}` : "Uploading";
+    status.textContent = `${label}…`;
+    try {
+      await uploadOne(f, (frac) => (status.textContent = `${label} · ${Math.round(frac * 100)}%`));
+      done++;
+    } catch (err) {
+      failed++;
+      toast(`Couldn't upload ${f.name}: ${err.message}`, "error", 6000);
+    }
+  }
+  uploading = false;
+  status.hidden = true;
+  if (done) toast(`Uploaded ${done} item${done === 1 ? "" : "s"}${failed ? `, ${failed} failed` : ""}. Press Post on one to share it.`, "ok", 4000);
+  load(true);
+});
+
 $("#lib-filters").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-filter]");
   if (!b) return;
@@ -291,6 +416,9 @@ sentinel.observe($("#lib-more"));
 export function enter() {
   load(true);
 }
+
+/** Files still uploading (leaving the page would cut them off). */
+export const isBusy = () => uploading;
 
 export function leave() {
   closeLightbox();

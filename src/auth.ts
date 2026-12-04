@@ -114,6 +114,33 @@ export async function readSession(request: Request, env: Env): Promise<Session |
 	}
 }
 
+// ---------- Age check (Legal+ posts) ----------
+// A visitor who confirms they're 18+ gets a signed cookie, so it works without an account.
+const AGE_COOKIE = "cm_age";
+const AGE_MAX_AGE = 60 * 60 * 24 * 365;
+
+export async function ageCookie(env: Env, secure: boolean): Promise<string> {
+	const payload = b64url(enc.encode(JSON.stringify({ a: 18, e: Math.floor(Date.now() / 1000) + AGE_MAX_AGE })));
+	const sig = await crypto.subtle.sign("HMAC", await signingKey(env), enc.encode(`age\0${payload}`));
+	return `${AGE_COOKIE}=${payload}.${b64url(sig)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${AGE_MAX_AGE}${secure ? "; Secure" : ""}`;
+}
+
+export async function hasAgeCookie(request: Request, env: Env): Promise<boolean> {
+	if (!isConfigured(env)) return false;
+	const match = (request.headers.get("cookie") ?? "").match(/(?:^|;\s*)cm_age=([^;]+)/);
+	if (!match) return false;
+	const [payload, sig] = match[1].split(".");
+	if (!payload || !sig) return false;
+	try {
+		const ok = await crypto.subtle.verify("HMAC", await signingKey(env), fromB64url(sig), enc.encode(`age\0${payload}`));
+		if (!ok) return false;
+		const data = JSON.parse(dec.decode(fromB64url(payload))) as { e?: unknown };
+		return typeof data.e === "number" && data.e > Date.now() / 1000;
+	} catch {
+		return false;
+	}
+}
+
 export function sessionCookie(value: string, secure: boolean, maxAge = SESSION_MAX_AGE): string {
 	return `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? "; Secure" : ""}`;
 }

@@ -18,6 +18,7 @@
   <a class="brand" href="/" data-link><span class="brand-dot"></span><span class="brand-word">camemory</span></a>
   <nav>
     <a href="/" data-link data-route="live">Live</a>
+    <a href="/videos" data-link data-route="videos">Videos</a>
     <a href="/studio" data-link data-route="studio">Studio</a>
     <a href="/library" data-link data-route="library" class="member-only">Library</a>
     <a href="/people" data-link data-route="people" class="owner-only">People<span class="nav-badge" id="people-badge" hidden></span></a>
@@ -44,7 +45,7 @@
     <form id="signup-form" class="login-card" hidden>
       <div class="login-mark"><span class="brand-dot big"></span></div>
       <h1>Create an account</h1>
-      <p class="muted">With an account you get your own box in Studio. The owner approves new accounts first.</p>
+      <p class="muted">Comment and like right away. Once the owner approves you, you also get your own box in Studio and can post videos.</p>
       <input type="text" id="signup-name" autocomplete="username" placeholder="Your name (others see it)" maxlength="30" required>
       <input type="password" id="signup-password" autocomplete="new-password" placeholder="Password (8 or more characters)" minlength="8" required>
       <input type="password" id="signup-password2" autocomplete="new-password" placeholder="Password again" minlength="8" required>
@@ -271,6 +272,83 @@
     </div>
   </section>
 
+  <!-- Videos: everything posted, a category, or a channel -->
+  <section id="view-videos" class="view" hidden>
+    <div class="v-head">
+      <div class="v-titles">
+        <h1 id="v-title">Videos</h1>
+        <p class="muted small" id="v-sub" hidden></p>
+      </div>
+      <span class="spacer"></span>
+      <form class="v-search" id="v-search" role="search">
+        <input type="text" id="v-q" placeholder="Search titles, names, #tags" maxlength="100" autocomplete="off" enterkeyhint="search">
+        <button type="submit">Search</button>
+      </form>
+      <button id="v-post" class="primary member-only" type="button">Post</button>
+    </div>
+    <nav class="v-cats" id="v-cats" aria-label="Categories"></nav>
+    <div id="v-gate" class="v-gate" hidden></div>
+    <div id="v-body">
+      <div class="vgrid" id="v-grid"></div>
+      <div class="lib-empty" id="v-empty" hidden>
+        <h2 id="v-empty-title">Nothing posted yet</h2>
+        <p class="muted" id="v-empty-text"></p>
+      </div>
+      <div class="lib-more"><button id="v-more" class="ghost" hidden>Load more</button></div>
+      <section class="v-feed" id="v-feed" hidden>
+        <div class="v-feed-head"><h2>From around the web</h2><span class="muted small">Recent videos on other sites</span></div>
+        <div class="vgrid" id="v-feed-grid"></div>
+      </section>
+    </div>
+  </section>
+
+  <!-- Watch one post -->
+  <section id="view-watch" class="view" hidden>
+    <div id="w-gate" class="v-gate" hidden></div>
+    <div class="lib-empty" id="w-missing" hidden>
+      <h2>This post isn't here</h2>
+      <p class="muted">It may have been taken down.</p>
+      <a class="button" href="/videos" data-link>Browse videos</a>
+    </div>
+    <div class="w-page" id="w-page" hidden>
+      <div class="w-main">
+        <div class="w-player" id="w-player"></div>
+        <h1 class="w-title" id="w-title"></h1>
+        <div class="w-bar">
+          <div class="w-by">
+            <a id="w-author" href="#" data-link></a>
+            <span class="muted small" id="w-stats"></span>
+            <a class="vchip" id="w-cat" href="#" data-link hidden></a>
+          </div>
+          <span class="spacer"></span>
+          <button id="w-like" type="button" aria-pressed="false" aria-label="Like" title="Like"><span aria-hidden="true">♥</span><span id="w-like-n">0</span></button>
+          <button id="w-share" type="button">Share</button>
+          <a id="w-source" class="button" href="#" target="_blank" rel="noopener noreferrer" hidden></a>
+          <button id="w-edit" type="button" hidden>Edit</button>
+          <button id="w-remove" type="button" class="danger" hidden>Remove</button>
+        </div>
+        <p class="w-desc" id="w-desc" hidden></p>
+        <div class="w-tags" id="w-tags"></div>
+
+        <section class="w-comments">
+          <h2 id="w-ccount">Comments</h2>
+          <form id="w-cform" class="c-form" hidden>
+            <div class="c-replying muted small" id="w-replying" hidden>Replying to <b id="w-replying-to"></b> <button type="button" class="ghost small" id="w-cancel-reply">Cancel</button></div>
+            <textarea id="w-cbody" maxlength="2000" rows="2" placeholder="Add a comment"></textarea>
+            <div class="c-send"><button type="submit" class="primary small" id="w-csend">Comment</button></div>
+          </form>
+          <p class="muted small" id="w-csignin" hidden><a href="/signin" data-link>Sign in</a> or <a href="/signin?signup=1" data-link>create an account</a> to comment and like.</p>
+          <p class="muted small" id="w-cempty" hidden>No comments yet.</p>
+          <div id="w-comments"></div>
+        </section>
+      </div>
+      <aside class="w-side" id="w-side" hidden>
+        <h2 id="w-related-title">More</h2>
+        <div class="w-related" id="w-related"></div>
+      </aside>
+    </div>
+  </section>
+
   <!-- Library -->
   <section id="view-library" class="view" hidden>
     <div class="lib-head">
@@ -283,12 +361,14 @@
       </div>
       <span class="spacer"></span>
       <span class="muted small" id="lib-stats"></span>
+      <span class="muted small" id="lib-upload-status" hidden></span>
+      <label class="button small lib-upload" title="Add photos and videos from this device">Upload<input type="file" id="lib-upload" multiple accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime,.mov"></label>
       <button id="lib-select" class="small owner-only">Select</button>
     </div>
     <div class="grid" id="lib-grid"></div>
     <div class="lib-empty" id="lib-empty" hidden>
       <h2>Nothing saved yet</h2>
-      <p class="muted">Photos and recordings you take in Studio, or from the Live page, will show up here.</p>
+      <p class="muted">Photos and recordings you take in Studio, or from the Live page, will show up here. You can also upload them from this device.</p>
     </div>
     <div class="lib-more"><button id="lib-more" class="ghost" hidden>Load more</button></div>
     <div class="selbar" id="lib-selbar" hidden>
@@ -380,11 +460,66 @@
   <div class="lb-bar">
     <button id="lb-prev" class="glass" aria-label="Previous">‹</button>
     <div class="lb-info"><b id="lb-title"></b><span class="muted small" id="lb-sub"></span></div>
+    <button id="lb-post" class="glass">Post</button>
     <a id="lb-edit" class="button glass" href="#" data-link>Edit</a>
     <a id="lb-download" class="button glass" href="#">Download</a>
     <button id="lb-delete" class="glass danger owner-only">Delete</button>
     <button id="lb-next" class="glass" aria-label="Next">›</button>
     <button id="lb-close" class="glass" aria-label="Close">✕</button>
+  </div>
+</dialog>
+
+<dialog id="post-dialog" class="sheet" aria-labelledby="pd-heading">
+  <form id="post-form" class="panel" novalidate>
+    <div class="pd-head"><h2 id="pd-heading">Post to Videos</h2><button type="button" class="ghost small" id="pd-cancel" aria-label="Close">✕</button></div>
+    <div class="segmented" id="pd-tabs" role="tablist">
+      <button type="button" data-tab="library" role="tab">From Library</button>
+      <button type="button" data-tab="link" role="tab">Link</button>
+      <button type="button" data-tab="embed" role="tab">Embed code</button>
+    </div>
+    <div data-pane="library">
+      <div class="pd-chosen" id="pd-chosen" hidden><img alt=""><span class="muted small"></span></div>
+      <div id="pd-pick-wrap">
+        <div class="pd-pick" id="pd-pick"></div>
+        <p class="muted small" id="pd-pick-empty" hidden>Nothing in the Library yet. Take photos or record in Studio, or upload from the Library page.</p>
+        <button type="button" class="ghost small" id="pd-pick-more" hidden>More</button>
+      </div>
+    </div>
+    <div data-pane="link" hidden>
+      <label>Link to the video <input type="text" id="pd-url" inputmode="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off"></label>
+      <p class="hint">YouTube, Vimeo, Dailymotion, Twitch, Streamable, Rumble and the Internet Archive. It plays here in their player.</p>
+    </div>
+    <div data-pane="embed" hidden>
+      <label>Embed code <textarea id="pd-embed" rows="3" placeholder="&lt;iframe src=&quot;https://…&quot;&gt;&lt;/iframe&gt;"></textarea></label>
+      <p class="hint">From the site's Share › Embed. Only the player is kept.</p>
+    </div>
+    <label>Title <input type="text" id="pd-name" maxlength="150" autocomplete="off"></label>
+    <label>Description <textarea id="pd-desc" rows="3" maxlength="5000"></textarea></label>
+    <div class="pd-row">
+      <label>Category <select id="pd-cat"></select></label>
+      <label>Who sees it
+        <select id="pd-vis">
+          <option value="public">Everyone</option>
+          <option value="unlisted">Only people with the link</option>
+        </select>
+      </label>
+    </div>
+    <label>Tags <input type="text" id="pd-tags" placeholder="funny, music, live" maxlength="300" autocomplete="off"></label>
+    <p class="hint" id="pd-note">Anyone can watch what you post, no account needed. Legal+ posts are shown only to visitors who confirm they're 18 or older.</p>
+    <p class="error" id="pd-error" role="alert"></p>
+    <div class="pd-actions"><button type="submit" class="primary" id="pd-submit">Post</button></div>
+  </form>
+</dialog>
+
+<dialog id="feed-player" class="sheet wide" aria-labelledby="fp-title">
+  <div class="panel">
+    <div class="fp-frame" id="fp-frame"></div>
+    <div class="fp-bar">
+      <div class="lb-info"><b id="fp-title"></b><span class="muted small" id="fp-sub"></span></div>
+      <a id="fp-open" class="button" href="#" target="_blank" rel="noopener noreferrer">Open</a>
+      <button id="fp-post" class="member-only" type="button">Post this</button>
+      <button id="fp-close" class="ghost" type="button" aria-label="Close">✕</button>
+    </div>
   </div>
 </dialog>
 
