@@ -82,6 +82,12 @@ const timers = {
 const settings = (() => {
   try { return JSON.parse(localStorage.getItem("camemory.studio") ?? "{}"); } catch { return {}; }
 })();
+// Before Dec 2026 a microphone the list couldn't match was saved as "No audio" and stuck
+// there. Start each device over on its default microphone once.
+if (settings.micV !== 2) {
+  if (settings.micId === "none") delete settings.micId;
+  settings.micV = 2;
+}
 const fxOpts = { ...FX_DEFAULTS, ...(settings.fx ?? {}) };
 function saveSettings() {
   Object.assign(settings, {
@@ -481,19 +487,46 @@ async function refreshRecent() {
 })();
 
 // ---------- Camera ----------
-async function listDevices() {
+// Microphone ids that mean "whatever the system uses" rather than one microphone: the
+// unnamed, id-less entry browsers list before they're allowed the microphone, and
+// Chrome's "default" and "communications" entries. "Default microphone" stands for them.
+const SYSTEM_MIC = new Set(["", "default", "communications"]);
+
+/** The microphone picked in the list (or saved, before the list is filled). */
+const chosenMic = () => (sel.mic.options.length ? sel.mic.value : settings.micId ?? "");
+
+async function listDevices(askedMic = chosenMic()) {
   const devices = await navigator.mediaDevices.enumerateDevices();
   const cams = devices.filter((d) => d.kind === "videoinput");
-  const mics = devices.filter((d) => d.kind === "audioinput");
-  const fill = (select, list, extra, wanted) => {
-    select.replaceChildren(...extra.map(([v, t]) => new Option(t, v)), ...list.map((d, i) => new Option(d.label || `Device ${i + 1}`, d.deviceId)));
-    if ([...select.options].some((o) => o.value === wanted)) select.value = wanted;
+  const mics = devices.filter((d) => d.kind === "audioinput" && !SYSTEM_MIC.has(d.deviceId));
+  // Whatever can't be matched lands on the first option. For the microphone that's the
+  // default one, never "No audio".
+  const fill = (select, options, wanted) => {
+    select.replaceChildren(...options.map(([v, t]) => new Option(t, v)));
+    select.value = options.some(([v]) => v === wanted) ? wanted : options[0]?.[0] ?? "";
   };
   const camNow = stream?.getVideoTracks()[0]?.getSettings().deviceId;
-  const micNow = stream?.getAudioTracks()[0]?.getSettings().deviceId;
-  fill(sel.camera, cams, [], camNow ?? settings.cameraId);
-  fill(sel.mic, mics, [["none", "No audio"]], stream && !micNow ? "none" : micNow ?? settings.micId);
+  fill(sel.camera, cams.map((d, i) => [d.deviceId, d.label || `Camera ${i + 1}`]), camNow ?? settings.cameraId);
+
+  // Show the microphone actually in use. Safari doesn't always report a matching id for it
+  // (or any id), so try its name, then what was asked for. A failed microphone keeps the
+  // choice, so the next start asks for it again instead of settling on "No audio".
+  const track = stream?.getAudioTracks()[0];
+  let mic = askedMic;
+  if (track) {
+    const id = track.getSettings().deviceId;
+    const using = mics.find((d) => d.deviceId === id) ?? mics.find((d) => d.label && d.label === track.label);
+    mic = using?.deviceId ?? (askedMic === "none" ? "" : askedMic);
+  }
+  fill(sel.mic, [
+    ["", "Default microphone"],
+    ...mics.map((d, i) => [d.deviceId, d.label || `Microphone ${i + 1}`]),
+    ["none", "No audio"],
+  ], mic);
 }
+navigator.mediaDevices?.addEventListener?.("devicechange", () => {
+  if (stream) listDevices().catch(() => {});
+});
 
 // ---------- Keeping the camera going ----------
 // iPadOS pauses the camera while Safari is in the background, in Split View or Slide Over,
@@ -586,7 +619,7 @@ async function startCamera() {
   starting = (async () => {
     const res = Number(sel.res.value) || 720;
     const camId = sel.camera.value || settings.cameraId;
-    const micId = sel.mic.value || settings.micId;
+    const micId = chosenMic();
     const video = {
       width: { ideal: Math.round((res * 16) / 9) },
       height: { ideal: res },
@@ -614,13 +647,20 @@ async function startCamera() {
     if (audio) tries.push({ video: true, audio: false });
     let next = null;
     let error = null;
-    for (const c of tries) {
+    let micError = null;
+    for (let i = 0; i < tries.length; i++) {
+      const c = tries[i];
       try {
         next = await navigator.mediaDevices.getUserMedia(c);
         break;
       } catch (err) {
         error ??= err;
-        if (err.name === "NotAllowedError" || err.name === "SecurityError") break;
+        if (c.audio) micError = err;
+        if (err.name === "NotAllowedError" || err.name === "SecurityError") {
+          // Blocking only the microphone refuses the whole request; still try the camera alone.
+          if (!c.audio) break;
+          i = tries.length - 2;
+        }
       }
     }
     if (!next) {
@@ -671,7 +711,20 @@ async function startCamera() {
     timers.set("health", 1000, checkCamera);
     $("#camera-off").hidden = true;
     night?.reset();
-    await listDevices();
+    if (audio && !stream.getAudioTracks().length) {
+      const e = micError ?? new Error("No audio track");
+      report("mic-start", e, { mic: SYSTEM_MIC.has(micId) ? "default" : "chosen" });
+      toast(
+        e.name === "NotAllowedError"
+          ? "Microphone access is blocked, so the camera started without sound. Allow the microphone in the browser's site settings, then reload the page."
+          : e.name === "NotReadableError" || e.name === "AbortError"
+            ? "The microphone is busy (another app or tab has it), so the camera started without sound. Reload the page to try again."
+            : `The microphone didn't start (${e.message || e.name}), so the camera started without sound. Reload the page to try again.`,
+        "error",
+        9000,
+      );
+    }
+    await listDevices(micId);
     $("#cam-name").placeholder = defaultName();
     saveSettings();
     syncPipeline();
